@@ -1,6 +1,20 @@
-import type { InternetOutage, SocialUnrestEvent, MilitaryFlight, MilitaryFlightCluster, MilitaryVessel, MilitaryVesselCluster, USNIFleetReport, PanelConfig, MapLayers, NewsItem, MarketData, ClusteredEvent, CyberThreat, Monitor } from '@/types';
+import type { InternetOutage, SocialUnrestEvent, MilitaryFlight, MilitaryFlightCluster, MilitaryVessel, MilitaryVesselCluster, USNIFleetReport, PanelConfig, MapLayers, NewsItem, MarketData, ClusteredEvent, CyberThreat, Monitor, AisDisruptionEvent } from '@/types';
 import type { AirportDelayAlert, PositionSample } from '@/services/aviation';
 import type { IranEvent } from '@/generated/client/worldmonitor/conflict/v1/service_client';
+import type { ConflictEvent } from '@/services/conflict';
+import type { GpsJamHex } from '@/services/gps-interference';
+import type { OverlayId } from '@/utils/overlay-history';
+
+// Geometry-resolved satellite-fire shape ingested into CII. Mirrors the inline
+// projection built in DataLoaderManager.loadFirmsData so the cache can replay it
+// once precision country geometry is ready (#4512).
+export type SatelliteFireSignal = {
+  lat: number;
+  lon: number;
+  brightness: number;
+  frp: number;
+  region?: string;
+};
 import type { SanctionsPressureResult } from '@/services/sanctions-pressure';
 import type { RadiationWatchResult } from '@/services/radiation';
 import type { SecurityAdvisory } from '@/services/security-advisories';
@@ -12,13 +26,23 @@ import type { UnifiedSettingsTabId } from '@/components/settings-types';
 export type { UnifiedSettingsTabId };
 
 export interface UnifiedSettingsController {
-  open(tab?: UnifiedSettingsTabId): void;
+  open(tab?: UnifiedSettingsTabId, replaceOverlayId?: OverlayId, historyPending?: boolean): void;
+  close(): void;
+  hasPendingChanges(): boolean;
   refreshPanelToggles(): void;
   getButton(): HTMLButtonElement;
   destroy(): void;
 }
 
 export interface IntelligenceCache {
+  conflicts?: ConflictEvent[];
+  // Coordinate-resolved sources whose country-detail attribution depends on precision
+  // country geometry. They are ingested during the visible-data fan-out (before
+  // geometry is ready, so attribution is coarse/empty) and replayed once
+  // geometry lands — see refreshGeometryDependentCountryData (#4512).
+  gpsJamming?: GpsJamHex[];
+  aisDisruptions?: AisDisruptionEvent[];
+  satelliteFires?: SatelliteFireSignal[];
   flightDelays?: AirportDelayAlert[];
   thermalEscalation?: import('@/services/thermal-escalation').ThermalEscalationWatch;
   aircraftPositions?: PositionSample[];
@@ -43,6 +67,14 @@ export interface AppContext {
 
   panels: Record<string, import('@/components').Panel>;
   newsPanels: Record<string, import('@/components').NewsPanel>;
+  /**
+   * `feed category key → the panel key its NewsPanel registered under`, filled
+   * by panel-layout as it registers news panels. A category whose key was
+   * already claimed by a non-news panel never lands here, which is what stops
+   * the data layer resolving it as a news category (#5376). See
+   * `enabledNewsCategoryKeys` in src/config/feed-resolution.ts.
+   */
+  newsCategoryPanelKeys: Map<string, string>;
   panelSettings: Record<string, PanelConfig>;
 
   mapLayers: MapLayers;
@@ -63,13 +95,14 @@ export interface AppContext {
   seenGeoAlerts: Set<string>;
   monitors: Monitor[];
 
-  signalModal: import('@/components').SignalModal | null;
+  signalModal: import('@/components/SignalModal').SignalModal | null;
+  ensureSignalModal: () => Promise<import('@/components/SignalModal').SignalModal>;
   statusPanel: import('@/components').StatusPanel | null;
   searchModal: import('@/components').SearchModal | null;
   findingsBadge: import('@/components').IntelligenceGapBadge | null;
   breakingBanner: import('@/components/BreakingNewsBanner').BreakingNewsBanner | null;
   playbackControl: import('@/components').PlaybackControl | null;
-  exportPanel: import('@/utils').ExportPanel | null;
+  exportPanel: import('@/utils/export').ExportPanel | null;
   unifiedSettings: UnifiedSettingsController | null;
   pizzintIndicator: import('@/components').PizzIntIndicator | null;
   correlationEngine: import('@/services/correlation-engine').CorrelationEngine | null;
@@ -93,7 +126,15 @@ export interface AppContext {
   isPlaybackMode: boolean;
   isIdle: boolean;
   initialLoadComplete: boolean;
+  /**
+   * A clustering pass has completed successfully at least once, so `latestClusters`
+   * is an answer rather than "not computed yet". Distinct from `initialLoadComplete`,
+   * which is set before the clustering pass begins. Never reset: once a pass has
+   * settled, a later in-flight pass still leaves the previous clusters on screen.
+   */
+  clustersSettled: boolean;
   resolvedLocation: 'global' | 'america' | 'mena' | 'eu' | 'asia' | 'latam' | 'africa' | 'oceania';
+  activeChokepoint: string | null;
 
   initialUrlState: import('@/utils').ParsedMapUrlState | null;
   readonly PANEL_ORDER_KEY: string;

@@ -4,14 +4,14 @@ description: "Give Claude, Cursor, or your own AI agent live conflict, market, m
 metaTitle: "Build a Geopolitical Risk Agent with WorldMonitor MCP"
 keywords: "geopolitical risk agent, MCP intelligence server, WorldMonitor MCP, AI agent geopolitical data, real-time intelligence MCP"
 audience: "AI builders, developers, risk analysts, agent engineers"
-heroImage: "/blog/og/build-geopolitical-risk-agent-worldmonitor-mcp.png"
+heroImage: "/blog/images/blog/build-geopolitical-risk-agent-worldmonitor-mcp.jpg"
 pubDate: "2026-06-10"
-modifiedDate: "2026-06-13"
+modifiedDate: "2026-07-22"
 ---
 
 A geopolitical risk agent is an AI assistant that can answer live risk questions with current data instead of memory. It should know which countries are deteriorating, which chokepoints are stressed, which markets are moving, which flights or ships matter, and whether its data is fresh enough to trust.
 
-WorldMonitor is built for that pattern. The [MCP server](https://www.worldmonitor.app/docs/mcp-server) exposes the same intelligence stack that powers the dashboard through the [Model Context Protocol](https://modelcontextprotocol.io), so compatible clients can call live tools rather than scrape pages or paste screenshots into a chat window. If you want a no-code version first, start with [asking Claude what is happening in the world](/blog/posts/ask-claude-whats-happening-worldmonitor-mcp/); if you need deterministic backend jobs, use the [developer API overview](/blog/posts/build-on-worldmonitor-developer-api-open-source/) alongside MCP.
+WorldMonitor is built for that pattern. The [MCP server](https://www.worldmonitor.app/docs/mcp-overview) exposes the same intelligence stack that powers the dashboard through the [Model Context Protocol](https://modelcontextprotocol.io), so compatible clients can call live tools rather than scrape pages or paste screenshots into a chat window. If you want a no-code version first, start with [asking Claude what is happening in the world](/blog/posts/ask-claude-whats-happening-worldmonitor-mcp/); if you need deterministic backend jobs, use the [developer API overview](/blog/posts/build-on-worldmonitor-developer-api-open-source/) alongside MCP.
 
 This guide shows one practical build: a risk agent that can brief a country, check route exposure, summarize conflict signals, and return a source-aware answer.
 
@@ -43,7 +43,7 @@ The current WorldMonitor MCP server exposes:
 
 | Surface | What it gives the agent |
 |---|---|
-| 39 tools | Live or cache-backed calls across conflicts, markets, aviation, maritime, cyber, energy, forecasts, health, and country risk |
+| 63 tools | Live or cache-backed calls across conflicts, markets, aviation, maritime, cyber, energy, forecasts, health, country risk, and China decision signals |
 | 6 prompts | Pre-built workflows such as country briefing, conflict pulse, route risk check, and market-open prep |
 | 4 resources | Stable read-only URIs for country risk, chokepoint status, seed freshness, and market quotes |
 | OAuth and API-key auth | OAuth for supported MCP clients; `X-WorldMonitor-Key` for server-side scripts |

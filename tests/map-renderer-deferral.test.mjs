@@ -161,6 +161,14 @@ function mapContainerClass(sourceFile) {
   return cls;
 }
 
+function findClass(sourceFile, className) {
+  const cls = sourceFile.statements.find((statement) => (
+    ts.isClassDeclaration(statement) && statement.name?.text === className
+  ));
+  assert.ok(cls, `${className} class should exist`);
+  return cls;
+}
+
 function classMemberNames(cls) {
   return new Set(cls.members
     .filter((member) => ts.isPropertyDeclaration(member) || ts.isMethodDeclaration(member))
@@ -353,6 +361,221 @@ describe('map renderer deferral boundary', () => {
         `rehydrateActiveMap should replay ${setter}`,
       );
     }
+  });
+
+  it('queues chokepoint popup opens that arrive before the deferred renderer exists', () => {
+    const mapContainer = parseSource('src/components/MapContainer.ts');
+    const cls = mapContainerClass(mapContainer);
+    const members = classMemberNames(cls);
+
+    assert.ok(
+      members.has('pendingChokepointOpen'),
+      'MapContainer should cache chokepoint deep-link opens for deferred renderer replay',
+    );
+    assert.ok(
+      members.has('rendererReady'),
+      'MapContainer should track concrete renderer readiness before replaying chokepoint opens',
+    );
+    assert.ok(
+      members.has('replayPendingChokepointOpen'),
+      'MapContainer should replay queued chokepoint opens from explicit renderer-ready points',
+    );
+
+    const openBody = methodBodyText(cls, 'openChokepoint');
+    assert.match(
+      openBody,
+      /!this\.isChokepointRendererReady\(\)[\s\S]*this\.pendingChokepointOpen\s*=\s*id[\s\S]*return/,
+      'openChokepoint should queue the id until the concrete renderer is ready',
+    );
+
+    const replayBody = methodBodyText(cls, 'replayPendingChokepointOpen');
+    assert.match(
+      replayBody,
+      /this\.pendingChokepointOpen[\s\S]*this\.openChokepoint\(pendingChokepointOpen\)/,
+      'replayPendingChokepointOpen should drain the queued chokepoint through the public open path',
+    );
+
+    const rehydrateBody = methodBodyText(cls, 'rehydrateActiveMap');
+    assert.doesNotMatch(
+      rehydrateBody,
+      /pendingChokepointOpen/,
+      'rehydrateActiveMap must not consume chokepoint opens before async renderer readiness/fallback settles',
+    );
+
+    const markReadyBody = methodBodyText(cls, 'markRendererReady');
+    assert.match(
+      markReadyBody,
+      /!this\.isCurrentRendererInit\(token\)[\s\S]*this\.rendererReady\s*=\s*true[\s\S]*this\.replayPendingChokepointOpen\(\)/,
+      'the shared concrete-ready seam should replay queued chokepoint opens',
+    );
+
+    const svgBody = methodBodyText(cls, 'initSvgMap');
+    assert.match(
+      svgBody,
+      /this\.markRendererReady\(token\)/,
+      'SVG fallback should replay queued chokepoint opens once it is ready',
+    );
+
+    const deckBody = methodBodyText(cls, 'createDeckGLMap');
+    assert.match(
+      deckBody,
+      /await\s+this\.deckGLMap\.whenReady\(\)[\s\S]*this\.markRendererReady\(token\)/,
+      'DeckGL should replay queued chokepoint opens only after whenReady() succeeds',
+    );
+  });
+
+  it('queues viewport commands until a concrete renderer is ready', () => {
+    const cls = mapContainerClass(parseSource('src/components/MapContainer.ts'));
+    const members = classMemberNames(cls);
+
+    for (const member of [
+      'rendererReadyWaiters',
+      'pendingViewportActions',
+      'pendingCenter',
+      'whenRendererReady',
+      'whenViewportSettled',
+    ]) {
+      assert.ok(members.has(member), `MapContainer should expose deferred viewport member ${member}`);
+    }
+
+    assert.match(
+      methodBodyText(cls, 'setView'),
+      /!this\.isViewportRendererReady\(\)[\s\S]*this\.pendingViewportActions\.push/,
+      'named views should queue while an async renderer object is not yet usable',
+    );
+    assert.match(
+      methodBodyText(cls, 'setCenter'),
+      /!this\.isViewportRendererReady\(\)[\s\S]*this\.pendingCenter\s*=/,
+      'coordinate moves should queue while an async renderer object is not yet usable',
+    );
+    assert.match(
+      methodBodyText(cls, 'markRendererReady'),
+      /!this\.isCurrentRendererInit\(token\)[\s\S]*this\.rendererReady\s*=\s*true[\s\S]*this\.replayPendingViewportActions\(\)[\s\S]*waiter\.resolve\(\)/,
+      'readiness should replay queued viewport work before waking tool callers',
+    );
+  });
+
+  it('lets an explicit readiness request release the deferred DeckGL demand gate', () => {
+    const cls = mapContainerClass(parseSource('src/components/MapContainer.ts'));
+    assert.match(
+      methodBodyText(cls, 'whenRendererReady'),
+      /this\.rendererDemandRequested\s*=\s*true[\s\S]*this\.releaseRendererDemand\?\.\(\)/,
+      'agent demand should release an already-waiting DeckGL gate',
+    );
+    assert.match(
+      methodBodyText(cls, 'waitForDeckRendererDemand'),
+      /this\.rendererDemandRequested[\s\S]*return Promise\.resolve\(true\)[\s\S]*this\.releaseRendererDemand\s*=\s*finishIfCurrent/,
+      'DeckGL demand should work whether readiness was requested before or during the gate',
+    );
+    assert.match(
+      methodBodyText(cls, 'destroy'),
+      /rendererReadyWaiters[\s\S]*waiter\.reject/,
+      'destroy should not strand renderer-readiness callers',
+    );
+  });
+
+  it('publishes settled viewport state from animated DeckGL and globe moves', () => {
+    const deck = findClass(parseSource('src/components/DeckGLMap.ts'), 'DeckGLMap');
+    const globe = findClass(parseSource('src/components/GlobeMap.ts'), 'GlobeMap');
+
+    for (const method of ['setView', 'setCenter']) {
+      assert.match(
+        methodBodyText(deck, method),
+        /this\.markViewportMoving\([\s\S]*this\.maplibreMap\.flyTo/,
+        `DeckGLMap.${method} should start settlement tracking before flyTo`,
+      );
+      assert.match(
+        methodBodyText(globe, method),
+        /this\.moveViewport\(/,
+        `GlobeMap.${method} should route through the shared tracked movement helper`,
+      );
+    }
+
+    assert.match(
+      methodBodyText(deck, 'setCenter'),
+      /this\.pendingCenter\s*=\s*\{\s*lat,\s*lon\s*\}[\s\S]*this\.state\.zoom\s*=\s*zoom[\s\S]*this\.maplibreMap\.flyTo[\s\S]*this\.onStateChange\?\.\(this\.getState\(\)\)/,
+      'DeckGLMap.setCenter should expose its target center and zoom before publishing state',
+    );
+
+    for (const method of ['setView', 'setCenter']) {
+      assert.match(
+        methodBodyText(deck, method),
+        /const viewportMovementGeneration\s*=\s*this\.markViewportMoving[\s\S]*this\.maplibreMap\.flyTo\([\s\S]*VIEWPORT_MOVEMENT_EVENT_KEY\]: viewportMovementGeneration/s,
+        `DeckGLMap.${method} should tag MapLibre moveend events with its viewport generation`,
+      );
+    }
+
+    assert.match(
+      methodBodyText(deck, 'initDeck'),
+      /const eventGeneration\s*=\s*\(event as unknown as ViewportMovementEventData\)\[VIEWPORT_MOVEMENT_EVENT_KEY\][\s\S]*if \(eventGeneration !== undefined && eventGeneration !== viewportMovementGeneration\) return;[\s\S]*this\.pendingCenter = null/s,
+      'DeckGLMap should ignore a stale moveend before clearing the active pending center',
+    );
+
+    assert.match(
+      methodBodyText(globe, 'settleViewportMovement'),
+      /this\.onStateChangeCb\?\.\(this\.getState\(\)\)[\s\S]*resolve\?\.\(completed\)/,
+      'globe settlement should publish visible state before resolving tool callers',
+    );
+    assert.match(
+      methodBodyText(globe, 'markViewportMoving'),
+      /this\.viewportAutoRotateBeforeMove\s*=\s*this\.controls\.autoRotate[\s\S]*this\.controls\.autoRotate\s*=\s*false/,
+      'globe settlement should suspend auto-rotation before a tracked camera tween',
+    );
+    assert.match(
+      methodBodyText(globe, 'moveViewport'),
+      /this\.markViewportMoving\([\s\S]*this\.globe\.pointOfView/,
+      'the shared globe movement helper should track before mutating the camera',
+    );
+    for (const renderer of [deck, globe]) {
+      assert.match(
+        methodBodyText(renderer, 'markViewportMoving'),
+        /this\.resolveViewportSettled\?\.\(false\)[\s\S]*this\.viewportSettledPromise\s*=\s*new Promise/,
+        `${renderer.id.name}.markViewportMoving should interrupt the previous generation`,
+      );
+    }
+    assert.match(
+      methodBodyText(globe, 'settleViewportMovement'),
+      /!this\.destroyed[\s\S]*this\.controlsAutoRotateBeforePause\s*=\s*this\.viewportAutoRotateBeforeMove[\s\S]*this\.controls\.autoRotate\s*=\s*this\.viewportAutoRotateBeforeMove[\s\S]*this\.viewportAutoRotateBeforeMove\s*=\s*null/,
+      'globe settlement should restore the pre-move auto-rotation state now or after render pause',
+    );
+    assert.match(
+      methodBodyText(globe, 'initGlobe'),
+      /pauseAutoRotate[\s\S]*this\.viewportAutoRotateBeforeMove\s*=\s*false[\s\S]*controls\.autoRotate\s*=\s*false/,
+      'user interaction should cancel pre-move auto-rotation restoration',
+    );
+    assert.match(
+      methodBodyText(globe, 'onStateChanged'),
+      /this\.onStateChangeCb\s*=\s*cb/,
+      'GlobeMap should honor the MapContainer state-change callback contract',
+    );
+    for (const method of ['zoomInGlobe', 'zoomOutGlobe', 'fitCountry', 'setZoom']) {
+      assert.match(
+        methodBodyText(globe, method),
+        /this\.moveViewport\(/,
+        `GlobeMap.${method} should cancel older moves and publish settled state`,
+      );
+      assert.doesNotMatch(
+        methodBodyText(globe, method),
+        /this\.globe\.pointOfView\([^)]*,\s*\d+/,
+        `GlobeMap.${method} must not bypass tracked movement`,
+      );
+    }
+  });
+
+  // The MapContainer queue only covers "no renderer object yet". A deferred
+  // renderer object can exist while its underlying map (DeckGL maplibreMap /
+  // GlobeMap globe) is still being built asynchronously — rehydrateActiveMap
+  // replays the queued open *before* createDeckGLMap awaits whenReady(). Each
+  // renderer's setCenter no-ops until its map exists, so openChokepoint must
+  // defer the pan+popup until it is ready rather than dropping it silently.
+  it('defers chokepoint opens in the async WebGL/globe renderers until their map is built', () => {
+    const deckBody = methodBodyText(findClass(parseSource('src/components/DeckGLMap.ts'), 'DeckGLMap'), 'openChokepoint');
+    assert.match(deckBody, /this\.maplibreMap/, 'DeckGLMap.openChokepoint should gate on maplibreMap readiness');
+    assert.match(deckBody, /whenReady\(\)/, 'DeckGLMap.openChokepoint should defer until whenReady() when maplibreMap is not built yet');
+
+    const globeBody = methodBodyText(findClass(parseSource('src/components/GlobeMap.ts'), 'GlobeMap'), 'openChokepoint');
+    assert.match(globeBody, /this\.globe/, 'GlobeMap.openChokepoint should gate on globe readiness');
+    assert.match(globeBody, /whenReady\(\)/, 'GlobeMap.openChokepoint should defer until whenReady() when the globe is not built yet');
   });
 
   it('gates desktop DeckGL startup behind viewport idle or first interaction', () => {

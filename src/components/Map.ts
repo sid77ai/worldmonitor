@@ -16,6 +16,7 @@ import type { RadiationObservation } from '@/services/radiation';
 import { getSeverityColor } from '@/services/weather';
 import { startSmartPollLoop, type SmartPollLoopHandle } from '@/services/smart-poll-loop';
 import { scheduleAfterFirstPaint, yieldToMain } from '@/utils/after-paint';
+import { measure, mutate } from '@/utils/layout-batch';
 import { getCachedMilitaryBases, preloadMilitaryBases } from '@/services/military-base-config';
 import {
   INTEL_HOTSPOTS,
@@ -50,7 +51,6 @@ import {
   setCIIGetter,
   setGeoAlertGetter,
 } from '@/services/hotspot-escalation';
-import { getCountryScore } from '@/services/country-instability';
 import { getCachedCountryScoreValue } from '@/services/cached-risk-scores';
 import { getAlertsNearLocation } from '@/services/geo-convergence';
 import { getCountryAtCoordinates, getCountryBbox } from '@/services/country-geometry';
@@ -62,6 +62,7 @@ import {
   getLayerExplanation,
   getLayersForVariant,
   hasCuratedLayerExplanation,
+  isSunsetLayer,
   resolveLayerLabel,
   type MapVariant,
 } from '@/config/map-layer-definitions';
@@ -73,6 +74,7 @@ import {
   startCountryClickGesture,
   updateCountryClickGestureDrag,
 } from './map-interaction-guard';
+import { resolveClusterGlContext } from './map-cluster-gl';
 
 
 export type TimeRange = '1h' | '6h' | '24h' | '48h' | '7d' | 'all';
@@ -89,6 +91,8 @@ export interface MapState {
 export interface MapComponentOptions {
   chrome?: boolean;
   isMobile?: boolean;
+  /** App-owned entitlement guard; omitted for the public embed renderer. */
+  canToggleLayer?: (layer: keyof MapLayers, currentlyEnabled: boolean | undefined) => boolean;
 }
 
 interface HotspotWithBreaking extends Hotspot {
@@ -115,6 +119,14 @@ interface WorldTopology extends Topology {
 }
 
 export class MapComponent {
+  private static readonly MOBILE_MIN_EARTHQUAKE_MAGNITUDE = 5;
+  private static readonly MOBILE_MAX_IRAN_EVENTS = 50;
+  // #4669: how long markers pulse after a render before settling to static.
+  // Infinite opacity pulses hold a permanent compositing layer per marker
+  // (385 of 517 desktop layers; Layerize ~34% of the main thread scales with
+  // the count), so after the attention window the pulses are switched off via
+  // the .markers-settled class. Any overlay re-render re-arms the window.
+  private static readonly MARKER_SETTLE_MS = 6000;
   private static readonly LAYER_ZOOM_THRESHOLDS: Partial<
     Record<keyof MapLayers, { minZoom: number; showLabels?: number }>
   > = {
@@ -125,10 +137,13 @@ export class MapComponent {
       natural: { minZoom: 1, showLabels: 2 },
     };
 
+  private static readonly SVG_MARKER_DOM_ZOOM_LAYERS = new Set<keyof MapLayers>(['bases', 'nuclear']);
+
   private container: HTMLElement;
   private svg: d3.Selection<SVGSVGElement, unknown, null, undefined>;
   private wrapper: HTMLElement;
   private overlays: HTMLElement;
+  private markerSettleTimer: ReturnType<typeof setTimeout> | null = null;
   private clusterCanvas: HTMLCanvasElement;
   private clusterGl: WebGLRenderingContext | null = null;
   private state: MapState;
@@ -206,6 +221,24 @@ export class MapComponent {
   private destroyed = false;
   // Mobile loads the lighter 110m country topology (U6); passed in from MapContainer.
   private readonly isMobile: boolean;
+  private readonly canToggleLayer: NonNullable<MapComponentOptions['canToggleLayer']>;
+  private overlayAppendTarget: ParentNode | null = null;
+  private labelVisibilityScheduled = false;
+  private pendingLabelVisibilityZoom = 1;
+  private lastContainerSize = { width: 0, height: 0 };
+  // #5080 slice 2: last zoom (4dp) whose overlay counter-scale CSS vars were
+  // written — lets applyTransform() skip same-value setProperty calls that
+  // would restyle every marker on every render pass.
+  private lastOverlayVarZoom = '';
+  // Desktop measures label overlap from the start; mobile defers until the first
+  // interaction. The effective value is set in the constructor (= !this.isMobile);
+  // false here documents the mobile-off default.
+  private mobileLabelVisibilityArmed = false;
+  // All container/document interaction listeners are registered with this signal so
+  // destroy() can remove them in one shot. The container node is reused across
+  // renderer switches (MapContainer keeps one element and rebuilds MapComponent on it),
+  // so listeners left attached would retain every destroyed instance forever.
+  private readonly listenerAbort = new AbortController();
 
   constructor(container: HTMLElement, initialState: MapState, options: MapComponentOptions = {}) {
     this.container = container;
@@ -213,6 +246,8 @@ export class MapComponent {
     this.hotspots = [...INTEL_HOTSPOTS];
     const chrome = options.chrome ?? true;
     this.isMobile = options.isMobile ?? false;
+    this.canToggleLayer = options.canToggleLayer ?? (() => true);
+    this.mobileLabelVisibilityArmed = !this.isMobile;
 
     this.wrapper = document.createElement('div');
     this.wrapper.className = 'map-wrapper';
@@ -297,11 +332,16 @@ export class MapComponent {
       if (this.isResizing) return;
       for (const entry of entries) {
         const { width, height } = entry.contentRect;
-        if (width > 0 && height > 0 && (width !== lastWidth || height !== lastHeight)) {
-          lastWidth = width;
-          lastHeight = height;
-          requestAnimationFrame(() => this.render());
-        }
+        if (width === lastWidth && height === lastHeight) continue;
+        lastWidth = width;
+        lastHeight = height;
+        // Record zero-size (hidden) transitions too, not just visible sizes.
+        // getKnownContainerSize() falls back to a live read whenever the cache
+        // is zero, so recording the hide keeps render()'s zero-size skip intact
+        // and lets a reveal center off current dimensions instead of the last
+        // visible ones (#5022 review). Only a visible size is worth rendering.
+        this.rememberContainerSize({ width, height });
+        if (width > 0 && height > 0) this.scheduleRender();
       }
     });
     this.resizeObserver.observe(this.container);
@@ -309,7 +349,7 @@ export class MapComponent {
     // Re-render when page becomes visible again (after browser throttling)
     this.boundVisibilityHandler = () => {
       if (!document.hidden) {
-        requestAnimationFrame(() => this.render());
+        this.scheduleRender();
       }
     };
     document.addEventListener('visibilitychange', this.boundVisibilityHandler);
@@ -319,16 +359,21 @@ export class MapComponent {
     const wasResizing = this.isResizing;
     this.isResizing = value;
     if (wasResizing && !value) {
-      requestAnimationFrame(() => this.render());
+      this.scheduleRender();
     }
   }
 
   public resize(): void {
-    requestAnimationFrame(() => this.render());
+    this.scheduleRender();
   }
 
   public destroy(): void {
     this.destroyed = true;
+    this.listenerAbort.abort();
+    if (this.markerSettleTimer !== null) {
+      clearTimeout(this.markerSettleTimer);
+      this.markerSettleTimer = null;
+    }
     window.removeEventListener('theme-changed', this.handleThemeChange);
     document.removeEventListener('visibilitychange', this.boundVisibilityHandler);
     if (this.resizeObserver) {
@@ -491,11 +536,13 @@ export class MapComponent {
       'weather', 'fires',                     // operational risk
       'economic',                             // infrastructure context
     ];
-    const layers = SITE_VARIANT === 'tech' ? techLayers
+    // Filter sunset layers (e.g. iranAttacks) so the SVG/mobile picker matches
+    // getLayersForVariant / DeckGL — otherwise a dead raw-key toggle wastes a slot (#6046).
+    const layers = (SITE_VARIANT === 'tech' ? techLayers
                  : SITE_VARIANT === 'finance' ? financeLayers
                  : SITE_VARIANT === 'happy' ? happyLayers
                  : SITE_VARIANT === 'energy' ? energyLayers
-                 : fullLayers;
+                 : fullLayers).filter((key) => !isSunsetLayer(key));
     const MAX_SVG_LAYERS = 9;
     const enforceLayerLimit = () => {
       const allBtns = Array.from(toggles.querySelectorAll<HTMLButtonElement>('.layer-toggle'));
@@ -840,6 +887,7 @@ export class MapComponent {
   }
 
   private setupZoomHandlers(): void {
+    const signal = this.listenerAbort.signal;
     let isDragging = false;
     let lastPos = { x: 0, y: 0 };
     let lastTouchDist = 0;
@@ -880,7 +928,7 @@ export class MapComponent {
         }
         this.applyTransform();
       },
-      { passive: false }
+      { passive: false, signal }
     );
 
     // Mouse drag for panning
@@ -892,7 +940,7 @@ export class MapComponent {
         startCountryClickGesture(countryClickGesture, { x: e.clientX, y: e.clientY });
         this.container.style.cursor = 'grabbing';
       }
-    });
+    }, { signal });
 
     document.addEventListener('mousemove', (e) => {
       if (!isDragging) return;
@@ -907,7 +955,7 @@ export class MapComponent {
 
       lastPos = { x: e.clientX, y: e.clientY };
       this.applyTransform();
-    });
+    }, { signal });
 
     document.addEventListener('mouseup', () => {
       if (isDragging) {
@@ -915,7 +963,7 @@ export class MapComponent {
         finishCountryClickGesture(countryClickGesture);
         this.container.style.cursor = 'grab';
       }
-    });
+    }, { signal });
 
     let touchStartPos = { x: 0, y: 0 };
     let touchDragActive = false;
@@ -924,6 +972,8 @@ export class MapComponent {
     const touchHistory: Array<{ x: number; y: number; t: number }> = [];
     let inertiaRaf = 0;
 
+    // Keep tap starts out of the label-collision pass; arm it only once the
+    // gesture actually moves/zooms the viewport.
     this.container.addEventListener('touchstart', (e) => {
       if (shouldIgnoreInteractionStart(e.target)) return;
       cancelAnimationFrame(inertiaRaf);
@@ -949,7 +999,7 @@ export class MapComponent {
         touchHistory.length = 0;
         touchHistory.push({ x: touch1.clientX, y: touch1.clientY, t: performance.now() });
       }
-    }, { passive: false });
+    }, { passive: false, signal });
 
     this.container.addEventListener('touchmove', (e) => {
       const touch1 = e.touches[0];
@@ -975,6 +1025,7 @@ export class MapComponent {
         this.state.pan.y += (center.y - lastTouchCenter.y) * panSpeed;
         lastTouchCenter = center;
 
+        this.resumeMobileLabelVisibility();
         this.applyTransform();
       } else if (e.touches.length === 1 && isDragging && touch1) {
         if (!touchDragActive) {
@@ -982,6 +1033,7 @@ export class MapComponent {
           const dy0 = touch1.clientY - touchStartPos.y;
           if (Math.hypot(dx0, dy0) < TOUCH_DRAG_THRESHOLD) return;
           touchDragActive = true;
+          this.resumeMobileLabelVisibility();
         }
 
         e.preventDefault();
@@ -1000,7 +1052,7 @@ export class MapComponent {
 
         this.applyTransform();
       }
-    }, { passive: false });
+    }, { passive: false, signal });
 
     this.container.addEventListener('touchend', () => {
       if (touchDragActive && touchHistory.length >= 2) {
@@ -1029,7 +1081,7 @@ export class MapComponent {
       touchDragActive = false;
       lastTouchDist = 0;
       touchHistory.length = 0;
-    });
+    }, { signal });
 
     this.container.addEventListener('click', (e) => {
       if (!this.onCountryClick) return;
@@ -1054,7 +1106,7 @@ export class MapComponent {
       if (hit) {
         this.onCountryClick({ lat, lon, code: hit.code, name: hit.name });
       }
-    });
+    }, { signal });
 
     this.container.style.cursor = 'grab';
   }
@@ -1072,18 +1124,19 @@ export class MapComponent {
       }
       this.baseRendered = false;
       this.render();
-      // Re-render after layout stabilizes to catch full container width
-      requestAnimationFrame(() => requestAnimationFrame(() => this.render()));
+      // Re-render after layout stabilizes to catch full container width.
+      this.scheduleRender();
     } catch (e) {
       console.error('Failed to load map data:', e);
     }
   }
 
   private initClusterRenderer(): void {
-    // WebGL clustering disabled - just get context for clearing canvas
-    const gl = this.clusterCanvas.getContext('webgl');
-    if (!gl) return;
-    this.clusterGl = gl;
+    // WebGL clustering disabled - just get context for clearing canvas.
+    // resolveClusterGlContext() rejects the truthy-but-method-less stub that
+    // canvas fingerprint blockers return, which used to crash the whole
+    // dynamic-layer render pass from clearClusterCanvas() (WORLDMONITOR-YG/YH).
+    this.clusterGl = resolveClusterGlContext(this.clusterCanvas);
   }
 
   private clearClusterCanvas(): void {
@@ -1102,10 +1155,46 @@ export class MapComponent {
   public scheduleRender(): void {
     if (this.renderScheduled) return;
     this.renderScheduled = true;
-    requestAnimationFrame(() => {
-      this.renderScheduled = false;
-      this.render();
+    measure(() => {
+      const { width, height } = this.readContainerSize();
+      const measuredAt = performance.now();
+      mutate(() => {
+        if (this.destroyed) {
+          this.renderScheduled = false;
+          return;
+        }
+        if (measuredAt - this.lastRenderTime < this.MIN_RENDER_INTERVAL_MS) {
+          this.renderScheduled = false;
+          this.scheduleRender();
+          return;
+        }
+        this.lastRenderTime = measuredAt;
+        this.renderScheduled = false;
+        this.renderWithSize(width, height);
+      });
     });
+  }
+
+  private rememberContainerSize(size: { width: number; height: number }): { width: number; height: number } {
+    this.lastContainerSize = size;
+    return size;
+  }
+
+  private readContainerSize(): { width: number; height: number } {
+    return this.rememberContainerSize({
+      width: this.container.clientWidth,
+      height: this.container.clientHeight,
+    });
+  }
+
+  private getKnownContainerSize(): { width: number; height: number } {
+    return this.lastContainerSize.width > 0 && this.lastContainerSize.height > 0
+      ? this.lastContainerSize
+      : this.readContainerSize();
+  }
+
+  private appendOverlay(node: Node): void {
+    (this.overlayAppendTarget ?? this.overlays).appendChild(node);
   }
 
   public render(): void {
@@ -1117,8 +1206,18 @@ export class MapComponent {
     }
     this.lastRenderTime = now;
 
-    const width = this.container.clientWidth;
-    const height = this.container.clientHeight;
+    // Use the ResizeObserver-maintained cache instead of a live clientWidth/
+    // clientHeight read: render() fires repeatedly as data streams in on boot,
+    // and each live read interleaved with the prior tick's SVG writes forces a
+    // synchronous layout (the #5017 boot reflow). getKnownContainerSize() falls
+    // back to a live read only when the cache is still empty (first paint).
+    const { width, height } = this.getKnownContainerSize();
+    this.renderWithSize(width, height);
+  }
+
+  private renderWithSize(width: number, height: number): void {
+    if (this.destroyed) return;
+    this.rememberContainerSize({ width, height });
 
     // Skip render if container has no dimensions (tab throttled, hidden, etc.)
     if (width === 0 || height === 0) {
@@ -1210,7 +1309,7 @@ export class MapComponent {
         // sub-50ms tasks (#4442), so the overlay build is neither blocking nor one long task.
         scheduleAfterFirstPaint(() => { void this.renderInitialDynamicPass(); });
       }
-      this.applyTransform();
+      this.applyTransform(false);
       return;
     }
 
@@ -1227,12 +1326,12 @@ export class MapComponent {
         console.error('[Map] POST-RENDER: Countries failed to render despite baseRendered=true. Forcing full rebuild.');
         this.baseRendered = false;
         // Schedule a retry on next frame instead of immediate recursion
-        requestAnimationFrame(() => this.render());
+        this.scheduleRender();
         return;
       }
     }
 
-    this.applyTransform();
+    this.applyTransform(false);
   }
 
   // Builds the dynamic overlay layers (cables/pipelines/conflicts/AIS/cluster/overlays).
@@ -1273,12 +1372,12 @@ export class MapComponent {
   // (off the critical path + split into sub-50ms tasks). Steady-state renders run synchronously.
   private async renderInitialDynamicPass(): Promise<void> {
     if (this.destroyed || !this.svg) return;
-    this.initialDynamicRendered = true;
-    const width = this.container.clientWidth;
-    const height = this.container.clientHeight;
+    const { width, height } = this.getKnownContainerSize();
+    if (this.destroyed) return;
     if (width === 0 || height === 0) return; // next real render handles it
+    this.initialDynamicRendered = true;
     await this.renderDynamicLayers(width, height, true);
-    if (!this.destroyed) this.applyTransform();
+    if (!this.destroyed) this.applyTransform(false);
   }
 
   private renderGrid(
@@ -1565,9 +1664,21 @@ export class MapComponent {
     return clusters;
   }
 
+  private isLayerZoomVisible(layer: keyof MapLayers): boolean {
+    if (!this.state.layers[layer]) return false;
+    const thresholds = MapComponent.LAYER_ZOOM_THRESHOLDS[layer];
+    if (!thresholds) return true;
+    return Boolean(this.layerZoomOverrides[layer]) || this.state.zoom >= thresholds.minZoom;
+  }
+
   private renderOverlays(projection: d3.GeoProjection): void {
     setTrustedHtml(this.overlays, trustedHtml('', "legacy direct innerHTML migration"));
+    this.labelVisibilityScheduled = false;
+    const fragment = document.createDocumentFragment();
+    const previousTarget = this.overlayAppendTarget;
+    this.overlayAppendTarget = fragment;
 
+    try {
     // Strategic waterways
     if (this.state.layers.waterways) {
       this.renderWaterways(projection);
@@ -1584,7 +1695,7 @@ export class MapComponent {
     }
 
     // Nuclear facilities (always HTML - shapes convey status)
-    if (this.state.layers.nuclear) {
+    if (this.state.layers.nuclear && this.isLayerZoomVisible('nuclear')) {
       NUCLEAR_FACILITIES.forEach((facility) => {
         const pos = projection([facility.lon, facility.lat]);
         if (!pos) return;
@@ -1607,7 +1718,7 @@ export class MapComponent {
           });
         });
 
-        this.overlays.appendChild(div);
+        this.appendOverlay(div);
       });
     }
 
@@ -1634,7 +1745,7 @@ export class MapComponent {
           });
         });
 
-        this.overlays.appendChild(div);
+        this.appendOverlay(div);
       });
     }
 
@@ -1664,14 +1775,17 @@ export class MapComponent {
           this.popup.loadConflictHistory(zone);
         });
 
-        this.overlays.appendChild(clickArea);
+        this.appendOverlay(clickArea);
       });
       this.renderConflictEventMarkers(projection);
     }
 
     // Iran events (severity-colored circles matching DeckGL layer)
     if (this.state.layers.iranAttacks && this.iranEvents.length > 0) {
-      this.iranEvents.forEach((ev) => {
+      const iranEventsForRender = this.isMobile
+        ? this.iranEvents.slice(0, MapComponent.MOBILE_MAX_IRAN_EVENTS)
+        : this.iranEvents;
+      iranEventsForRender.forEach((ev) => {
         const pos = projection([ev.longitude, ev.latitude]);
         if (!pos || !Number.isFinite(pos[0]) || !Number.isFinite(pos[1])) return;
 
@@ -1698,7 +1812,7 @@ export class MapComponent {
           });
         });
 
-        this.overlays.appendChild(div);
+        this.appendOverlay(div);
       });
     }
 
@@ -1732,12 +1846,12 @@ export class MapComponent {
           this.onHotspotClick?.(spot);
         });
 
-        this.overlays.appendChild(div);
+        this.appendOverlay(div);
       });
     }
 
     // Military bases (always HTML - nation colors matter)
-    if (this.state.layers.bases) {
+    if (this.state.layers.bases && this.isLayerZoomVisible('bases')) {
       this.getMilitaryBasesForRender().forEach((base) => {
         const pos = projection([base.lon, base.lat]);
         if (!pos) return;
@@ -1764,7 +1878,7 @@ export class MapComponent {
           });
         });
 
-        this.overlays.appendChild(div);
+        this.appendOverlay(div);
       });
     }
 
@@ -1774,9 +1888,12 @@ export class MapComponent {
       const filteredQuakes = this.state.timeRange === 'all'
         ? this.earthquakes
         : this.earthquakes.filter((eq) => eq.occurredAt >= Date.now() - this.getTimeRangeMs());
-      console.log('[Map] After time filter:', filteredQuakes.length, 'earthquakes. TimeRange:', this.state.timeRange);
+      const quakesForRender = this.isMobile
+        ? filteredQuakes.filter((eq) => eq.magnitude >= MapComponent.MOBILE_MIN_EARTHQUAKE_MAGNITUDE)
+        : filteredQuakes;
+      console.log('[Map] After time/mobile filter:', quakesForRender.length, 'earthquakes. TimeRange:', this.state.timeRange);
       let rendered = 0;
-      filteredQuakes.forEach((eq) => {
+      quakesForRender.forEach((eq) => {
         const pos = projection([eq.location?.longitude ?? 0, eq.location?.latitude ?? 0]);
         if (!pos) {
           console.log('[Map] Earthquake position null for:', eq.place, eq.location?.longitude, eq.location?.latitude);
@@ -1809,7 +1926,7 @@ export class MapComponent {
           });
         });
 
-        this.overlays.appendChild(div);
+        this.appendOverlay(div);
       });
       console.log('[Map] Actually rendered', rendered, 'earthquake markers');
     }
@@ -1842,7 +1959,7 @@ export class MapComponent {
           });
         });
 
-        this.overlays.appendChild(div);
+        this.appendOverlay(div);
       });
     }
 
@@ -1875,7 +1992,7 @@ export class MapComponent {
           });
         });
 
-        this.overlays.appendChild(div);
+        this.appendOverlay(div);
       });
     }
 
@@ -1908,7 +2025,7 @@ export class MapComponent {
           });
         });
 
-        this.overlays.appendChild(div);
+        this.appendOverlay(div);
       });
     }
 
@@ -1944,7 +2061,7 @@ export class MapComponent {
           });
         });
 
-        this.overlays.appendChild(div);
+        this.appendOverlay(div);
       });
     }
 
@@ -1980,7 +2097,7 @@ export class MapComponent {
           });
         });
 
-        this.overlays.appendChild(div);
+        this.appendOverlay(div);
       });
 
       this.repairShips.forEach((ship) => {
@@ -2013,7 +2130,7 @@ export class MapComponent {
           });
         });
 
-        this.overlays.appendChild(div);
+        this.appendOverlay(div);
       });
     }
 
@@ -2046,7 +2163,7 @@ export class MapComponent {
           });
         });
 
-        this.overlays.appendChild(div);
+        this.appendOverlay(div);
       });
     }
 
@@ -2082,7 +2199,7 @@ export class MapComponent {
           });
         });
 
-        this.overlays.appendChild(div);
+        this.appendOverlay(div);
       });
     }
 
@@ -2119,7 +2236,7 @@ export class MapComponent {
           });
         });
 
-        this.overlays.appendChild(div);
+        this.appendOverlay(div);
       });
     }
 
@@ -2159,7 +2276,7 @@ export class MapComponent {
           });
         });
 
-        this.overlays.appendChild(div);
+        this.appendOverlay(div);
       });
     }
 
@@ -2199,7 +2316,7 @@ export class MapComponent {
           });
         });
 
-        this.overlays.appendChild(div);
+        this.appendOverlay(div);
       });
     }
 
@@ -2269,7 +2386,7 @@ export class MapComponent {
           }
         });
 
-        this.overlays.appendChild(div);
+        this.appendOverlay(div);
       });
     }
 
@@ -2307,14 +2424,13 @@ export class MapComponent {
           });
         });
 
-        this.overlays.appendChild(div);
+        this.appendOverlay(div);
       });
     }
 
     // Tech Events / Conferences (📅 icons) - with clustering
     if (this.state.layers.techEvents && this.techEvents.length > 0) {
-      const mapWidth = this.container.clientWidth;
-      const mapHeight = this.container.clientHeight;
+      const { width: mapWidth, height: mapHeight } = this.getKnownContainerSize();
 
       // Map events to have lon property for clustering, filter visible
       const visibleEvents = this.techEvents
@@ -2367,7 +2483,7 @@ export class MapComponent {
           }
         });
 
-        this.overlays.appendChild(div);
+        this.appendOverlay(div);
       });
     }
 
@@ -2404,7 +2520,7 @@ export class MapComponent {
           });
         });
 
-        this.overlays.appendChild(div);
+        this.appendOverlay(div);
       });
     }
 
@@ -2441,7 +2557,7 @@ export class MapComponent {
           });
         });
 
-        this.overlays.appendChild(div);
+        this.appendOverlay(div);
       });
     }
 
@@ -2478,7 +2594,7 @@ export class MapComponent {
           });
         });
 
-        this.overlays.appendChild(div);
+        this.appendOverlay(div);
       });
     }
 
@@ -2515,7 +2631,7 @@ export class MapComponent {
           });
         });
 
-        this.overlays.appendChild(div);
+        this.appendOverlay(div);
       });
     }
 
@@ -2547,7 +2663,7 @@ export class MapComponent {
           });
         });
 
-        this.overlays.appendChild(div);
+        this.appendOverlay(div);
 
         // Add label for high/elevated activity hubs at sufficient zoom
         if ((activity.activityLevel === 'high' || (activity.activityLevel === 'elevated' && this.state.zoom >= 2)) && this.state.zoom >= 1.5) {
@@ -2556,7 +2672,7 @@ export class MapComponent {
           label.textContent = activity.city;
           label.style.left = `${pos[0]}px`;
           label.style.top = `${pos[1] + 14}px`;
-          this.overlays.appendChild(label);
+          this.appendOverlay(label);
         }
       });
     }
@@ -2589,7 +2705,7 @@ export class MapComponent {
           });
         });
 
-        this.overlays.appendChild(div);
+        this.appendOverlay(div);
       });
     }
 
@@ -2655,7 +2771,7 @@ export class MapComponent {
           }
         });
 
-        this.overlays.appendChild(div);
+        this.appendOverlay(div);
       });
     }
 
@@ -2698,7 +2814,7 @@ export class MapComponent {
           });
         });
 
-        this.overlays.appendChild(div);
+        this.appendOverlay(div);
       });
     }
 
@@ -2732,7 +2848,7 @@ export class MapComponent {
           });
         });
 
-        this.overlays.appendChild(div);
+        this.appendOverlay(div);
       });
     }
 
@@ -2782,7 +2898,7 @@ export class MapComponent {
           });
         });
 
-        this.overlays.appendChild(div);
+        this.appendOverlay(div);
 
         // Render flight track if available
         if (flight.track && flight.track.length > 1 && this.state.zoom >= 2) {
@@ -2837,7 +2953,7 @@ export class MapComponent {
           });
         });
 
-        this.overlays.appendChild(div);
+        this.appendOverlay(div);
       });
 
       // Military Vessels (warships, carriers, submarines)
@@ -2885,7 +3001,7 @@ export class MapComponent {
           });
         });
 
-        this.overlays.appendChild(div);
+        this.appendOverlay(div);
 
         // Render vessel track if available
         if (vessel.track && vessel.track.length > 1 && this.state.zoom >= 2) {
@@ -2939,7 +3055,7 @@ export class MapComponent {
           });
         });
 
-        this.overlays.appendChild(div);
+        this.appendOverlay(div);
       });
     }
 
@@ -2984,7 +3100,7 @@ export class MapComponent {
           });
         });
 
-        this.overlays.appendChild(div);
+        this.appendOverlay(div);
       });
     }
 
@@ -3006,7 +3122,7 @@ export class MapComponent {
         dot.style.backgroundColor = color;
         dot.title = `${fire.region} — ${Math.round(fire.brightness)}K, ${fire.frp}MW`;
 
-        this.overlays.appendChild(dot);
+        this.appendOverlay(dot);
       });
     }
 
@@ -3043,9 +3159,28 @@ export class MapComponent {
             this.showWebcamTooltip(cam as WebcamEntry, e.clientX, e.clientY);
           }
         });
-        this.overlays.appendChild(dot);
+        this.appendOverlay(dot);
       });
     }
+
+    } finally {
+      this.overlayAppendTarget = previousTarget;
+      this.overlays.appendChild(fragment);
+      this.armMarkerSettle();
+    }
+  }
+
+  // #4669: let freshly-rendered markers pulse for the attention window, then
+  // add .markers-settled on the wrapper so main.css stops the infinite pulses
+  // and their compositing layers are released while the map is idle.
+  private armMarkerSettle(): void {
+    this.wrapper.classList.remove('markers-settled');
+    if (this.markerSettleTimer !== null) clearTimeout(this.markerSettleTimer);
+    this.markerSettleTimer = setTimeout(() => {
+      this.markerSettleTimer = null;
+      if (this.destroyed) return;
+      this.wrapper.classList.add('markers-settled');
+    }, MapComponent.MARKER_SETTLE_MS);
   }
 
   private renderConflictEventMarkers(projection: d3.GeoProjection): void {
@@ -3085,7 +3220,7 @@ export class MapComponent {
         div.appendChild(badge);
       }
 
-      this.overlays.appendChild(div);
+      this.appendOverlay(div);
     });
   }
 
@@ -3099,7 +3234,7 @@ export class MapComponent {
       'border:1px solid rgba(60,120,60,0.6)',
       'padding:8px 12px',
       'border-radius:3px',
-      'font-size:11px',
+      'font-size:calc(11px * var(--wm-panel-effective-scale, 1))',
       'font-family:var(--font-mono)',
       'color:#d4d4d4',
       'max-width:240px',
@@ -3108,7 +3243,7 @@ export class MapComponent {
       'line-height:1.5',
     ].join(';');
     const closeBtn = document.createElement('button');
-    closeBtn.style.cssText = 'position:absolute;top:4px;right:4px;background:none;border:none;color:#888;cursor:pointer;font-size:14px;line-height:1;padding:2px 4px;';
+    closeBtn.style.cssText = 'position:absolute;top:4px;right:4px;background:none;border:none;color:#888;cursor:pointer;font-size:calc(14px * var(--wm-panel-effective-scale, 1));line-height:1;padding:2px 4px;';
     closeBtn.setAttribute('aria-label', 'Close');
     closeBtn.textContent = '×';
     closeBtn.addEventListener('click', () => tooltip.remove());
@@ -3137,14 +3272,14 @@ export class MapComponent {
     tooltip.appendChild(title);
 
     const meta = document.createElement('div');
-    meta.style.cssText = 'opacity:0.7;font-size:10px;margin-top:2px;';
+    meta.style.cssText = 'opacity:0.7;font-size:calc(10px * var(--wm-panel-effective-scale, 1));margin-top:2px;';
     meta.textContent = [cam.country, cam.category].filter(Boolean).join(' \u00B7 ');
     if (meta.textContent) tooltip.appendChild(meta);
 
     const previewDiv = document.createElement('div');
     previewDiv.style.marginTop = '6px';
     const loadingSpan = document.createElement('span');
-    loadingSpan.style.cssText = 'opacity:0.5;font-size:10px;';
+    loadingSpan.style.cssText = 'opacity:0.5;font-size:calc(10px * var(--wm-panel-effective-scale, 1));';
     loadingSpan.textContent = 'Loading preview...';
     previewDiv.appendChild(loadingSpan);
     tooltip.appendChild(previewDiv);
@@ -3154,7 +3289,7 @@ export class MapComponent {
       link.href = `https://www.windy.com/webcams/${cam.webcamId}`;
       link.target = '_blank';
       link.rel = 'noopener';
-      link.style.cssText = 'display:block;margin-top:4px;color:#00d4ff;font-size:11px;text-decoration:none;';
+      link.style.cssText = 'display:block;margin-top:4px;color:#00d4ff;font-size:calc(11px * var(--wm-panel-effective-scale, 1));text-decoration:none;';
       link.textContent = 'Open on Windy \u2197';
       tooltip.appendChild(link);
     }
@@ -3174,7 +3309,7 @@ export class MapComponent {
             previewDiv.appendChild(imgEl);
           } else {
             const span = document.createElement('span');
-            span.style.cssText = 'opacity:0.5;font-size:10px;';
+            span.style.cssText = 'opacity:0.5;font-size:calc(10px * var(--wm-panel-effective-scale, 1));';
             span.textContent = 'Preview unavailable';
             previewDiv.appendChild(span);
           }
@@ -3243,7 +3378,7 @@ export class MapComponent {
           item.appendChild(nameSpan);
           if (webcam.country) {
             const cc = document.createElement('span');
-            cc.style.cssText = 'float:right;opacity:0.4;font-size:10px;margin-left:6px;';
+            cc.style.cssText = 'float:right;opacity:0.4;font-size:calc(10px * var(--wm-panel-effective-scale, 1));margin-left:6px;';
             cc.textContent = webcam.country;
             item.appendChild(cc);
           }
@@ -3289,7 +3424,7 @@ export class MapComponent {
         });
       });
 
-      this.overlays.appendChild(div);
+      this.appendOverlay(div);
     });
   }
 
@@ -3324,7 +3459,7 @@ export class MapComponent {
         });
       });
 
-      this.overlays.appendChild(div);
+      this.appendOverlay(div);
     });
   }
 
@@ -3385,7 +3520,7 @@ export class MapComponent {
         });
       });
 
-      this.overlays.appendChild(div);
+      this.appendOverlay(div);
     });
   }
 
@@ -3421,7 +3556,7 @@ export class MapComponent {
         });
       });
 
-      this.overlays.appendChild(div);
+      this.appendOverlay(div);
     });
   }
 
@@ -3518,8 +3653,17 @@ export class MapComponent {
   }
 
   public flashLocation(lat: number, lon: number, durationMs = 2000): void {
-    const width = this.container.clientWidth;
-    const height = this.container.clientHeight;
+    // flashMapForNews() flashes the map once per matching news item, firing in
+    // bursts across load passes (hundreds of calls shortly after load) against a
+    // container whose size is not changing. A live clientWidth/clientHeight read
+    // here forced a synchronous layout of the whole base-map SVG on every call
+    // (~75ms across the load in the authenticated DebugBear trace — the dominant
+    // Map forced-reflow, #5049 / tail of #5017/#5022). Route through the
+    // ResizeObserver-maintained cache
+    // instead; it falls back to a live read only while the cache is empty
+    // (first paint). This is the draw/render path, not a one-shot viewport
+    // command, so the cache is the correct source (#5022).
+    const { width, height } = this.getKnownContainerSize();
     if (!width || !height) return;
 
     const projection = this.getProjection(width, height);
@@ -3531,7 +3675,7 @@ export class MapComponent {
     flash.style.left = `${pos[0]}px`;
     flash.style.top = `${pos[1]}px`;
     flash.style.setProperty('--flash-duration', `${durationMs}ms`);
-    this.overlays.appendChild(flash);
+    this.appendOverlay(flash);
 
     window.setTimeout(() => {
       flash.remove();
@@ -3539,7 +3683,7 @@ export class MapComponent {
   }
 
   public initEscalationGetters(): void {
-    setCIIGetter((code) => getCachedCountryScoreValue(code) ?? getCountryScore(code));
+    setCIIGetter(getCachedCountryScoreValue);
     setGeoAlertGetter(getAlertsNearLocation);
   }
 
@@ -3579,6 +3723,7 @@ export class MapComponent {
   ]);
 
   public toggleLayer(layer: keyof MapLayers, source: 'user' | 'programmatic' = 'user'): void {
+    if (!this.canToggleLayer(layer, this.state.layers[layer])) return;
     console.log(`[Map.toggleLayer] ${layer}: ${this.state.layers[layer]} -> ${!this.state.layers[layer]}`);
     this.state.layers[layer] = !this.state.layers[layer];
     if (this.state.layers[layer]) {
@@ -3608,7 +3753,7 @@ export class MapComponent {
 
     this.onLayerChange?.(layer, this.state.layers[layer], source);
     // Defer render to next frame to avoid blocking the click handler
-    requestAnimationFrame(() => this.render());
+    this.scheduleRender();
   }
 
   public setOnLayerChange(callback: (layer: keyof MapLayers, enabled: boolean, source: 'user' | 'programmatic') => void): void {
@@ -3666,11 +3811,15 @@ export class MapComponent {
   public zoomIn(): void {
     this.state.zoom = Math.min(this.state.zoom + 0.5, 10);
     this.applyTransform();
+    // The on-screen +/- controls are excluded by shouldIgnoreInteractionStart, so a
+    // mobile user zooming only via buttons would never arm label thinning otherwise.
+    this.resumeMobileLabelVisibility();
   }
 
   public zoomOut(): void {
     this.state.zoom = Math.max(this.state.zoom - 0.5, 1);
     this.applyTransform();
+    this.resumeMobileLabelVisibility();
   }
 
   public reset(): void {
@@ -3682,14 +3831,14 @@ export class MapComponent {
     } else {
       this.applyTransform();
     }
+    this.resumeMobileLabelVisibility();
   }
 
   public triggerHotspotClick(id: string): void {
     const hotspot = this.hotspots.find(h => h.id === id);
     if (!hotspot) return;
 
-    const width = this.container.clientWidth;
-    const height = this.container.clientHeight;
+    const { width, height } = this.readContainerSize();
     const projection = this.getProjection(width, height);
     const pos = projection([hotspot.lon, hotspot.lat]);
     if (!pos) return;
@@ -3710,8 +3859,7 @@ export class MapComponent {
     const conflict = CONFLICT_ZONES.find(c => c.id === id);
     if (!conflict) return;
 
-    const width = this.container.clientWidth;
-    const height = this.container.clientHeight;
+    const { width, height } = this.readContainerSize();
     const projection = this.getProjection(width, height);
     const pos = projection(conflict.center as [number, number]);
     if (!pos) return;
@@ -3738,8 +3886,7 @@ export class MapComponent {
       return;
     }
 
-    const width = this.container.clientWidth;
-    const height = this.container.clientHeight;
+    const { width, height } = this.readContainerSize();
     const projection = this.getProjection(width, height);
     const pos = projection([base.lon, base.lat]);
     if (!pos) return;
@@ -3756,8 +3903,7 @@ export class MapComponent {
     const pipeline = PIPELINES.find(p => p.id === id);
     if (!pipeline || pipeline.points.length === 0) return;
 
-    const width = this.container.clientWidth;
-    const height = this.container.clientHeight;
+    const { width, height } = this.readContainerSize();
     const projection = this.getProjection(width, height);
     const midPoint = pipeline.points[Math.floor(pipeline.points.length / 2)] as [number, number];
     const pos = projection(midPoint);
@@ -3775,8 +3921,7 @@ export class MapComponent {
     const cable = UNDERSEA_CABLES.find(c => c.id === id);
     if (!cable || cable.points.length === 0) return;
 
-    const width = this.container.clientWidth;
-    const height = this.container.clientHeight;
+    const { width, height } = this.readContainerSize();
     const projection = this.getProjection(width, height);
     const midPoint = cable.points[Math.floor(cable.points.length / 2)] as [number, number];
     const pos = projection(midPoint);
@@ -3790,12 +3935,24 @@ export class MapComponent {
     });
   }
 
+  // Pan to a chokepoint/waterway and open its popup (chokepoint deep-link target).
+  // Pans first so the waterway lands at the container centre, where the popup is
+  // anchored — unlike the trigger* methods which project in place.
+  public openChokepoint(id: string): void {
+    if (this.destroyed) return;
+    const waterway = STRATEGIC_WATERWAYS.find(w => w.id === id || w.chokepointId === id);
+    if (!waterway) return;
+    this.setCenter(waterway.lat, waterway.lon);
+    this.setZoom(5);
+    const { width, height } = this.readContainerSize();
+    this.popup.show({ type: 'waterway', data: waterway, x: width / 2, y: height / 2 });
+  }
+
   public triggerDatacenterClick(id: string): void {
     const dc = AI_DATA_CENTERS.find(d => d.id === id);
     if (!dc) return;
 
-    const width = this.container.clientWidth;
-    const height = this.container.clientHeight;
+    const { width, height } = this.readContainerSize();
     const projection = this.getProjection(width, height);
     const pos = projection([dc.lon, dc.lat]);
     if (!pos) return;
@@ -3812,8 +3969,7 @@ export class MapComponent {
     const facility = NUCLEAR_FACILITIES.find(n => n.id === id);
     if (!facility) return;
 
-    const width = this.container.clientWidth;
-    const height = this.container.clientHeight;
+    const { width, height } = this.readContainerSize();
     const projection = this.getProjection(width, height);
     const pos = projection([facility.lon, facility.lat]);
     if (!pos) return;
@@ -3830,8 +3986,7 @@ export class MapComponent {
     const irradiator = GAMMA_IRRADIATORS.find(i => i.id === id);
     if (!irradiator) return;
 
-    const width = this.container.clientWidth;
-    const height = this.container.clientHeight;
+    const { width, height } = this.readContainerSize();
     const projection = this.getProjection(width, height);
     const pos = projection([irradiator.lon, irradiator.lat]);
     if (!pos) return;
@@ -3845,6 +4000,7 @@ export class MapComponent {
   }
 
   public enableLayer(layer: keyof MapLayers): void {
+    if (!this.canToggleLayer(layer, this.state.layers[layer])) return;
     if (!this.state.layers[layer]) {
       this.state.layers[layer] = true;
       const thresholds = MapComponent.LAYER_ZOOM_THRESHOLDS[layer];
@@ -3876,10 +4032,8 @@ export class MapComponent {
     this.render();
   }
 
-  private clampPan(): void {
+  private clampPan(width: number, height: number): void {
     const zoom = this.state.zoom;
-    const width = this.container.clientWidth;
-    const height = this.container.clientHeight;
 
     // Allow generous panning - maps should be explorable
     // Scale limits with zoom to allow reaching edges at higher zoom
@@ -3890,11 +4044,10 @@ export class MapComponent {
     this.state.pan.y = Math.max(-maxPanY, Math.min(maxPanY, this.state.pan.y));
   }
 
-  private applyTransform(): void {
-    this.clampPan();
+  private applyTransform(rebuildOnZoomVisibilityChange = true): void {
+    const { width, height } = this.getKnownContainerSize();
+    this.clampPan(width, height);
     const zoom = this.state.zoom;
-    const width = this.container.clientWidth;
-    const height = this.container.clientHeight;
 
     // With transform-origin: 0 0, we need to offset to keep center in view
     // Formula: translate first to re-center, then scale
@@ -3908,20 +4061,43 @@ export class MapComponent {
     // Set CSS variable for counter-scaling labels/markers
     // Labels: max 1.5x scale, so counter-scale = min(1.5, zoom) / zoom
     // Markers: fixed size, so counter-scale = 1 / zoom
-    const labelScale = Math.min(1.5, zoom) / zoom;
-    const markerScale = 1 / zoom;
-    this.wrapper.style.setProperty('--label-scale', String(labelScale));
-    this.wrapper.style.setProperty('--marker-scale', String(markerScale));
-    this.wrapper.style.setProperty('--zoom', String(zoom));
+    // #5080 slice 2: write the vars ONLY when zoom actually changed.
+    // applyTransform() also runs on every render/data pass at unchanged zoom,
+    // and each setProperty — even with an identical value — invalidates every
+    // var() consumer: invalidation tracking measured thousands of per-marker
+    // style recalcs in a single tap window (earthquake-marker 4356,
+    // hotspot-marker 1694, conflict-zone 1210) — the dominant mobile tap
+    // presentation cost.
+    const overlayVarZoom = zoom.toFixed(4);
+    if (this.lastOverlayVarZoom !== overlayVarZoom) {
+      this.lastOverlayVarZoom = overlayVarZoom;
+      const labelScale = Math.min(1.5, zoom) / zoom;
+      const markerScale = 1 / zoom;
+      this.wrapper.style.setProperty('--label-scale', String(labelScale));
+      this.wrapper.style.setProperty('--marker-scale', String(markerScale));
+      this.wrapper.style.setProperty('--zoom', String(zoom));
+    }
 
     // Smart label hiding based on zoom level and overlap
-    this.updateLabelVisibility(zoom);
-    this.updateZoomLayerVisibility();
+    if (this.shouldUpdateLabelVisibility()) this.updateLabelVisibility(zoom);
+    const zoomVisibilityChanged = this.updateZoomLayerVisibility();
     this.emitStateChange();
+    if (rebuildOnZoomVisibilityChange && zoomVisibilityChanged) this.scheduleRender();
   }
 
-  private updateZoomLayerVisibility(): void {
+  private shouldUpdateLabelVisibility(): boolean {
+    return !this.isMobile || this.mobileLabelVisibilityArmed;
+  }
+
+  private resumeMobileLabelVisibility(): void {
+    if (!this.isMobile || this.mobileLabelVisibilityArmed) return;
+    this.mobileLabelVisibilityArmed = true;
+    this.updateLabelVisibility(this.state.zoom);
+  }
+
+  private updateZoomLayerVisibility(): boolean {
     const zoom = this.state.zoom;
+    let visibilityChanged = false;
     (Object.keys(MapComponent.LAYER_ZOOM_THRESHOLDS) as (keyof MapLayers)[]).forEach((layer) => {
       const thresholds = MapComponent.LAYER_ZOOM_THRESHOLDS[layer];
       if (!thresholds) return;
@@ -3933,6 +4109,10 @@ export class MapComponent {
       const labelsVisible = enabled && zoom >= labelZoom;
       const hiddenAttr = `data-layer-hidden-${layer}`;
       const labelsHiddenAttr = `data-labels-hidden-${layer}`;
+      const wasVisible = !this.wrapper.hasAttribute(hiddenAttr);
+
+      const affectsSvgMarkerDom = MapComponent.SVG_MARKER_DOM_ZOOM_LAYERS.has(layer);
+      if (affectsSvgMarkerDom && wasVisible !== isVisible) visibilityChanged = true;
 
       if (isVisible) {
         this.wrapper.removeAttribute(hiddenAttr);
@@ -3950,6 +4130,7 @@ export class MapComponent {
       const autoHidden = enabled && !override && zoom < thresholds.minZoom;
       btn?.classList.toggle('auto-hidden', autoHidden);
     });
+    return visibilityChanged;
   }
 
   private emitStateChange(): void {
@@ -3957,15 +4138,30 @@ export class MapComponent {
   }
 
   private updateLabelVisibility(zoom: number): void {
-    const labels = this.overlays.querySelectorAll('.hotspot-label, .earthquake-label, .weather-label, .apt-label');
-    const labelRects: { el: Element; rect: DOMRect; priority: number }[] = [];
+    this.pendingLabelVisibilityZoom = zoom;
+    if (this.labelVisibilityScheduled) return;
+    this.labelVisibilityScheduled = true;
 
-    // Collect all label bounds with priority
+    measure(() => {
+      const measuredZoom = this.pendingLabelVisibilityZoom;
+      const labelRects = this.measureLabelVisibility();
+      mutate(() => {
+        this.labelVisibilityScheduled = false;
+        if (this.destroyed) return;
+        this.applyLabelVisibility(labelRects, measuredZoom);
+        if (this.pendingLabelVisibilityZoom !== measuredZoom) this.updateLabelVisibility(this.pendingLabelVisibilityZoom);
+      });
+    });
+  }
+
+  private measureLabelVisibility(): { el: HTMLElement; rect: DOMRect; priority: number }[] {
+    const labels = this.overlays.querySelectorAll('.hotspot-label, .earthquake-label, .weather-label, .apt-label');
+    const labelRects: { el: HTMLElement; rect: DOMRect; priority: number }[] = [];
+
     labels.forEach((label) => {
       const el = label as HTMLElement;
       const parent = el.closest('.hotspot, .earthquake-marker, .weather-marker, .apt-marker');
 
-      // Assign priority based on parent type and level
       let priority = 1;
       if (parent?.classList.contains('hotspot')) {
         const marker = parent.querySelector('.hotspot-marker');
@@ -3973,27 +4169,24 @@ export class MapComponent {
         else if (marker?.classList.contains('elevated')) priority = 3;
         else priority = 2;
       } else if (parent?.classList.contains('earthquake-marker')) {
-        priority = 4; // Earthquakes are important
+        priority = 4;
       } else if (parent?.classList.contains('weather-marker')) {
         if (parent.classList.contains('extreme')) priority = 5;
         else if (parent.classList.contains('severe')) priority = 4;
         else priority = 2;
       }
 
-      // Reset visibility first
-      el.style.opacity = '1';
-
-      // Get bounding rect (accounting for transforms)
-      const rect = el.getBoundingClientRect();
-      labelRects.push({ el, rect, priority });
+      labelRects.push({ el, rect: el.getBoundingClientRect(), priority });
     });
 
-    // Sort by priority (highest first)
+    return labelRects;
+  }
+
+  private applyLabelVisibility(labelRects: { el: HTMLElement; rect: DOMRect; priority: number }[], zoom: number): void {
     labelRects.sort((a, b) => b.priority - a.priority);
 
-    // Hide overlapping labels (keep higher priority visible)
     const visibleRects: DOMRect[] = [];
-    const minDistance = 30 / zoom; // Minimum pixel distance between labels
+    const minDistance = 30 / zoom;
 
     labelRects.forEach(({ el, rect, priority }) => {
       const overlaps = visibleRects.some((vr) => {
@@ -4004,9 +4197,9 @@ export class MapComponent {
       });
 
       if (overlaps && zoom < 2) {
-        // Hide overlapping labels when zoomed out, but keep high priority visible
-        (el as HTMLElement).style.opacity = priority >= 4 ? '0.7' : '0';
+        el.style.opacity = priority >= 4 ? '0.7' : '0';
       } else {
+        el.style.opacity = '1';
         visibleRects.push(rect);
       }
     });
@@ -4030,14 +4223,14 @@ export class MapComponent {
     const [minLon, minLat, maxLon, maxLat] = bbox;
     const midLon = (minLon + maxLon) / 2;
     const midLat = (minLat + maxLat) / 2;
-    const width = this.container.clientWidth;
-    const height = this.container.clientHeight;
+    const { width, height } = this.readContainerSize();
     const projection = this.getProjection(width, height);
     const topLeft = projection([minLon, maxLat]);
     const bottomRight = projection([maxLon, minLat]);
     if (!topLeft || !bottomRight) {
       this.state.zoom = 4;
       this.setCenter(midLat, midLon);
+      this.resumeMobileLabelVisibility();
       return;
     }
     const pxWidth = Math.abs(bottomRight[0] - topLeft[0]);
@@ -4047,6 +4240,7 @@ export class MapComponent {
     const zoomY = pxHeight > 0 ? (height * padFactor) / pxHeight : 4;
     this.state.zoom = Math.max(1, Math.min(8, Math.min(zoomX, zoomY)));
     this.setCenter(midLat, midLon);
+    this.resumeMobileLabelVisibility();
   }
 
   public getState(): MapState {
@@ -4054,8 +4248,7 @@ export class MapComponent {
   }
 
   public getCenter(): { lat: number; lon: number } | null {
-    const width = this.container.clientWidth;
-    const height = this.container.clientHeight;
+    const { width, height } = this.readContainerSize();
     const projection = this.getProjection(width, height);
     if (!projection.invert) return null;
     const zoom = this.state.zoom;
@@ -4102,8 +4295,7 @@ export class MapComponent {
 
   public setCenter(lat: number, lon: number): void {
     console.log('[Map] setCenter called:', { lat, lon });
-    const width = this.container.clientWidth;
-    const height = this.container.clientHeight;
+    const { width, height } = this.readContainerSize();
     const projection = this.getProjection(width, height);
     const pos = projection([lon, lat]);
     console.log('[Map] projected pos:', pos, 'container:', { width, height }, 'zoom:', this.state.zoom);

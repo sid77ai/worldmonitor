@@ -23,6 +23,7 @@ import { strict as assert } from 'node:assert';
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { dirname, resolve } from 'node:path';
+import vm from 'node:vm';
 
 import {
   BASE_URL,
@@ -49,9 +50,131 @@ function envKeyReq(body, headers = {}) {
   });
 }
 
+// Anonymous request (NO credentials) — exercises the public-discovery /
+// public-resource-read path an agent-readiness scanner (orank) uses.
+function anonReq(body, headers = {}) {
+  return new Request(BASE_URL, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', ...headers },
+    body: JSON.stringify(body),
+  });
+}
+
 // resources/read JSON-RPC body factory.
 function readBody(uri, id = 100) {
   return { jsonrpc: '2.0', id, method: 'resources/read', params: { uri } };
+}
+
+// Execute a served MCP App shell without pulling a browser-DOM dependency into
+// the Edge/API test surface. The widgets only need a deliberately small DOM:
+// id lookup, textContent, appendChild, style, theme attributes, and height
+// reporting. Keeping innerHTML as a throwing setter turns the harness into an
+// executable injection guard rather than another source-regex assertion.
+function mountWidgetHtml(html) {
+  class TestElement {
+    constructor(tagName, id = '') {
+      this.tagName = String(tagName).toUpperCase();
+      this.id = id;
+      this.className = '';
+      this.childNodes = [];
+      this.style = {};
+      this.attributes = {};
+      this._text = '';
+    }
+    appendChild(child) {
+      this.childNodes.push(child);
+      return child;
+    }
+    set textContent(value) {
+      this._text = value == null ? '' : String(value);
+      this.childNodes = [];
+    }
+    get textContent() {
+      return this._text + this.childNodes.map((child) => child.textContent).join('');
+    }
+    set innerHTML(_value) {
+      throw new Error('widget renderers must not write innerHTML');
+    }
+    setAttribute(name, value) {
+      this.attributes[name] = String(value);
+    }
+    getBoundingClientRect() {
+      return { height: 240 };
+    }
+  }
+
+  const byId = new Map();
+  for (const match of html.matchAll(/<([a-z][a-z0-9-]*)\b[^>]*\bid="([^"]+)"[^>]*>/gi)) {
+    byId.set(match[2], new TestElement(match[1], match[2]));
+  }
+  const created = [];
+  const documentElement = new TestElement('html');
+  const document = {
+    documentElement,
+    getElementById: (id) => byId.get(id) ?? null,
+    createElement: (tag) => {
+      const node = new TestElement(tag);
+      created.push(node);
+      return node;
+    },
+  };
+  const listeners = new Map();
+  const posted = [];
+  const parent = { postMessage: (message) => posted.push(message) };
+  const window = {
+    parent,
+    addEventListener: (type, listener) => listeners.set(type, listener),
+    matchMedia: () => ({ matches: false }),
+  };
+  const context = {
+    window,
+    document,
+    URL,
+    Intl,
+    Date,
+    Math,
+    Number,
+    String,
+    Object,
+    Array,
+    JSON,
+    isFinite,
+    isNaN,
+    getComputedStyle: () => ({ getPropertyValue: () => '' }),
+  };
+  const script = html.match(/<script>([\s\S]*)<\/script>/i)?.[1];
+  assert.ok(script, 'served widget HTML must contain an executable script');
+  vm.runInNewContext(script, context, { timeout: 1_000 });
+  assert.equal(typeof listeners.get('message'), 'function', 'widget must register its host message listener');
+
+  return {
+    posted,
+    sendToolResult(structuredContent) {
+      listeners.get('message')({
+        source: parent,
+        data: {
+          jsonrpc: '2.0',
+          method: 'ui/notifications/tool-result',
+          params: { result: { structuredContent } },
+        },
+      });
+    },
+    text(id) {
+      return byId.get(id)?.textContent ?? '';
+    },
+    nodes(id) {
+      const root = byId.get(id);
+      const result = [];
+      const visit = (node) => {
+        if (!node) return;
+        result.push(node);
+        node.childNodes.forEach(visit);
+      };
+      visit(root);
+      return result;
+    },
+    created,
+  };
 }
 
 // Mock fetch covering every read path the four resources can touch:
@@ -143,7 +266,8 @@ function installMockFetch({ riskPayload = null } = {}) {
 
 let handler;
 let mcpHandler;
-let RESOURCE_REGISTRY;
+let PUBLIC_RESOURCE_REGISTRY;
+let TEMPLATE_RESOURCE_REGISTRY;
 let TOOL_REGISTRY;
 let CHOKEPOINT_SLUGS;
 
@@ -160,7 +284,8 @@ describe('api/mcp.ts — resources capability + stability + auth-symmetry', () =
     const mod = await import(`../api/mcp.ts?t=${Date.now()}-resources`);
     handler = mod.default;
     mcpHandler = mod.mcpHandler;
-    RESOURCE_REGISTRY = mod.__testing__.RESOURCE_REGISTRY;
+    PUBLIC_RESOURCE_REGISTRY = mod.__testing__.PUBLIC_RESOURCE_REGISTRY;
+    TEMPLATE_RESOURCE_REGISTRY = mod.__testing__.TEMPLATE_RESOURCE_REGISTRY;
     TOOL_REGISTRY = mod.__testing__.TOOL_REGISTRY;
     CHOKEPOINT_SLUGS = mod.CHOKEPOINT_SLUGS;
   });
@@ -195,34 +320,606 @@ describe('api/mcp.ts — resources capability + stability + auth-symmetry', () =
   });
 
   // -------------------------------------------------------------------------
+  // MCP Apps handshake — initialize declares the extension (the SIGNAL that
+  // pairs with the ui:// resource + tool `_meta` CONTENT asserted below).
+  // Hosts and agent-readiness scanners classify an MCP-App surface off this
+  // `capabilities.extensions` key; 1.11.0 shipped the ui:// artifacts but not
+  // this declaration, so the surface read as a plain MCP server. Guarding it
+  // here keeps the full MCP Apps triad (capability + resource + tool meta)
+  // enforced in one file.
+  // -------------------------------------------------------------------------
+  it('initialize declares the MCP Apps extension capabilities.extensions["io.modelcontextprotocol/ui"]', async () => {
+    const res = await handler(envKeyReq({
+      jsonrpc: '2.0', id: 1, method: 'initialize',
+      params: { protocolVersion: '2025-03-26', capabilities: {}, clientInfo: { name: 'test', version: '1.0' } },
+    }));
+    assert.equal(res.status, 200);
+    const body = await res.json();
+    const extensions = body.result?.capabilities?.extensions;
+    assert.ok(extensions && typeof extensions === 'object',
+      'capabilities.extensions must be an object declaring supported MCP extensions');
+    assert.deepEqual(
+      extensions['io.modelcontextprotocol/ui'], {},
+      "capabilities.extensions['io.modelcontextprotocol/ui'] must be declared (empty object — the " +
+      'extension carries no negotiation parameters), signalling MCP Apps support to hosts/scanners',
+    );
+  });
+
+  // -------------------------------------------------------------------------
   // resources/list shape
   // -------------------------------------------------------------------------
-  it('resources/list returns exactly four entries with the documented URIs', async () => {
+  it('resources/list returns only concrete anon-readable resources: DATA freshness probe + ui:// shell, no {template} URIs', async () => {
     const res = await handler(envKeyReq({ jsonrpc: '2.0', id: 2, method: 'resources/list', params: {} }));
     assert.equal(res.status, 200);
     const body = await res.json();
     assert.ok(Array.isArray(body.result?.resources), 'result.resources must be an array');
-    assert.equal(body.result.resources.length, 4, `Expected 4 resources, got ${body.result.resources.length}`);
-
-    const expectedUris = [
-      'worldmonitor://countries/{iso2}/risk',
-      'worldmonitor://chokepoints/{slug}/status',
-      'worldmonitor://seed-meta/freshness',
-      'worldmonitor://markets/{symbol}/quote',
-    ];
+    // resources/list = concrete DATA resource(s) (metadata-only, anon-readable)
+    // + the MCP Apps ui:// app-shell (v1.11.0). NO {placeholder} templates —
+    // those moved to resources/templates/list (a literal {iso2} can't resolve,
+    // which would break an anonymous validator's resources/read probe).
     const actualUris = body.result.resources.map((r) => r.uri);
-    assert.deepEqual(actualUris, expectedUris, 'resource URIs and order must match the documented set');
-
+    assert.deepEqual(actualUris, [
+      'worldmonitor://seed-meta/freshness',
+      'ui://worldmonitor/country-risk.html',
+      'ui://worldmonitor/world-brief.html',
+      'ui://worldmonitor/country-brief.html',
+      'ui://worldmonitor/market-radar.html',
+      'ui://worldmonitor/chokepoint-monitor.html',
+      'ui://worldmonitor/news-intelligence.html',
+      'ui://worldmonitor/conflict-events.html',
+      'ui://worldmonitor/natural-disasters.html',
+      'ui://worldmonitor/prediction-markets.html',
+      'ui://worldmonitor/forecasts.html',
+    ], 'resources/list = concrete DATA freshness probe then the ui:// app-shell fleet, in registry order');
     for (const r of body.result.resources) {
       assert.equal(typeof r.uri, 'string', `resource ${r.uri}: uri must be a string`);
       assert.ok(r.uri.length > 0, `resource ${r.uri}: uri must be non-empty`);
+      assert.doesNotMatch(r.uri, /[{}]/,
+        `resource ${r.uri}: resources/list must not contain template {placeholder} URIs (use resources/templates/list)`);
       assert.equal(typeof r.name, 'string', `resource ${r.uri}: name must be a string`);
       assert.equal(typeof r.description, 'string', `resource ${r.uri}: description must be a string`);
-      assert.equal(r.mimeType, 'application/json', `resource ${r.uri}: mimeType must be application/json`);
+      // Per-uri mimeType: DATA resources are application/json; the MCP Apps
+      // ui:// shell is the extension's content profile text/html;profile=mcp-app.
+      const expectedMime = r.uri.startsWith('ui://') ? 'text/html;profile=mcp-app' : 'application/json';
+      assert.equal(r.mimeType, expectedMime, `resource ${r.uri}: mimeType must be ${expectedMime}`);
       // Internal authoring fields must NOT leak via resources/list.
+      assert.equal(r.read, undefined, `resource ${r.uri}: internal "read" must not leak via resources/list`);
       assert.equal(r.tool, undefined, `resource ${r.uri}: internal "tool" must not leak via resources/list`);
       assert.equal(r.paramExtractor, undefined, `resource ${r.uri}: internal "paramExtractor" must not leak via resources/list`);
       assert.equal(r.freshnessWrap, undefined, `resource ${r.uri}: internal "freshnessWrap" must not leak via resources/list`);
+      assert.equal(r.html, undefined, `resource ${r.uri}: internal "html" must not leak via resources/list`);
+      // ui:// shells advertise their CSP/render policy via _meta.ui; DATA
+      // resources carry no _meta.
+      if (r.uri.startsWith('ui://')) {
+        assert.ok(r._meta?.ui?.csp, `ui:// resource ${r.uri} must advertise _meta.ui.csp`);
+      } else {
+        assert.equal(r._meta, undefined, `DATA resource ${r.uri} must not carry _meta`);
+      }
+    }
+  });
+
+  // -------------------------------------------------------------------------
+  // MCP Apps ui:// resource — read is public + quota-exempt (v1.11.0)
+  // -------------------------------------------------------------------------
+  it('resources/read ui://worldmonitor/country-risk.html returns the app-shell HTML (mimeType text/html;profile=mcp-app)', async () => {
+    const res = await handler(envKeyReq(readBody('ui://worldmonitor/country-risk.html')));
+    assert.equal(res.status, 200);
+    const body = await res.json();
+    assert.equal(body.error, undefined, `unexpected error: ${JSON.stringify(body.error)}`);
+    assert.equal(body.result.contents.length, 1);
+    const c = body.result.contents[0];
+    assert.equal(c.uri, 'ui://worldmonitor/country-risk.html');
+    assert.equal(c.mimeType, 'text/html;profile=mcp-app');
+    assert.match(c.text, /^<!doctype html>/i, 'ui:// resource must return self-contained HTML');
+    assert.match(c.text, /ui\/initialize/, 'app shell must implement the MCP Apps postMessage handshake');
+    assert.match(c.text, /ui\/notifications\/tool-result/, 'app shell must consume tool-result notifications');
+  });
+
+  it('ui:// app-shell HTML carries the orank view-quality + view-csp signals (uppercase DOCTYPE, color-scheme, scoped CSP)', async () => {
+    // orank Experience checks mcp-apps-ui-quality / mcp-view-domain / mcp-view-csp
+    // read the served HTML statically. Guard each required token so a future
+    // edit can't silently regress the score.
+    const res = await handler(envKeyReq(readBody('ui://worldmonitor/country-risk.html')));
+    const html = (await res.json()).result.contents[0].text;
+
+    // ui-quality + view-domain: UPPERCASE DOCTYPE + color-scheme meta.
+    assert.match(html, /^<!DOCTYPE html>/, 'HTML must open with an uppercase <!DOCTYPE html> (orank mcp-apps-ui-quality)');
+    assert.match(html, /<meta\s+name="color-scheme"\s+content="light dark">/, 'must declare <meta name="color-scheme" content="light dark">');
+    assert.doesNotMatch(html, /wm_[a-f0-9]{40}|X-WorldMonitor-Key|Bearer\s+[A-Za-z0-9]/, 'app shell must not hardcode secrets/keys');
+
+    // view-csp: a <meta http-equiv> CSP scoping all four required directive categories.
+    const cspMatch = html.match(/<meta\s+http-equiv="Content-Security-Policy"\s+content="([^"]+)">/);
+    assert.ok(cspMatch, 'must carry a <meta http-equiv="Content-Security-Policy"> tag');
+    const csp = cspMatch[1];
+    assert.match(csp, /connect-src[^;]*worldmonitor\.app/, 'connect-src must include the MCP server origin');
+    assert.match(csp, /frame-ancestors[^;]*https:\/\/chatgpt\.com/, 'frame-ancestors must include https://chatgpt.com');
+    assert.match(csp, /frame-ancestors[^;]*https:\/\/claude\.ai/, 'frame-ancestors must include https://claude.ai');
+    assert.match(csp, /form-action\s+'none'/, 'form-action must be scoped');
+    assert.match(csp, /(img|script|style)-src/, 'img/script/style-src must be present');
+    assert.doesNotMatch(csp, /default-src\s+\*/, 'must NOT use a permissive default-src * (loses orank credit)');
+  });
+
+  it('resources/read ui:// response carries spec _meta.ui.csp with secure empty allowlists', async () => {
+    const res = await handler(envKeyReq(readBody('ui://worldmonitor/country-risk.html')));
+    const meta = (await res.json()).result.contents[0]._meta;
+    assert.ok(meta?.ui?.csp, 'contents[0]._meta.ui.csp must be present (ext-apps UIResourceMeta)');
+    // connectDomains mirrors the HTML meta CSP's connect-src (the MCP origin);
+    // the other allowlists stay empty (secure default — app loads nothing external).
+    assert.deepEqual(meta.ui.csp.connectDomains, ['https://worldmonitor.app', 'https://www.worldmonitor.app'],
+      'connectDomains must mirror the HTML connect-src (MCP server origin)');
+    assert.deepEqual(meta.ui.csp.resourceDomains, [], 'resourceDomains empty = no external resources');
+    assert.deepEqual(meta.ui.csp.frameDomains, [], 'frameDomains empty = no nested frames');
+    assert.deepEqual(meta.ui.csp.baseUriDomains, [], 'baseUriDomains empty = base-uri self');
+
+    // Consistency guard: every connectDomain must actually appear in the
+    // served HTML's connect-src (catches the two CSP declarations drifting).
+    // Parse the CSP from the meta CONTENT attribute — not a bare `connect-src`
+    // grep, which would also hit the word in the head comment.
+    const htmlRes = await handler(envKeyReq(readBody('ui://worldmonitor/country-risk.html')));
+    const html = (await htmlRes.json()).result.contents[0].text;
+    const cspContent = html.match(/<meta\s+http-equiv="Content-Security-Policy"\s+content="([^"]+)">/)[1];
+    const connectSrc = cspContent.match(/connect-src([^;]+)/)[1];
+    for (const d of meta.ui.csp.connectDomains) {
+      assert.ok(connectSrc.includes(d), `_meta.ui.csp.connectDomains "${d}" must also be in the HTML connect-src`);
+    }
+  });
+
+  it('resources/read of the ui:// shell is PUBLIC — served with NO credentials', async () => {
+    const anonReq = new Request(BASE_URL, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(readBody('ui://worldmonitor/country-risk.html')),
+    });
+    const res = await handler(anonReq);
+    assert.equal(res.status, 200, 'ui:// read must be servable without auth (static, data-free template)');
+    const body = await res.json();
+    assert.equal(body.error, undefined, `anon ui:// read must succeed, got: ${JSON.stringify(body.error)}`);
+    assert.equal(body.result.contents[0].mimeType, 'text/html;profile=mcp-app');
+  });
+
+  it('every tool _uiResourceUri resolves to a listed ui:// resource, and every ui:// resource is reachable (bidirectional integrity)', async () => {
+    // Enumerate the ui:// URIs the server actually advertises via resources/list.
+    const res = await handler(envKeyReq({ jsonrpc: '2.0', id: 9, method: 'resources/list', params: {} }));
+    const body = await res.json();
+    const listedUiUris = new Set(
+      body.result.resources.map((r) => r.uri).filter((u) => u.startsWith('ui://')),
+    );
+
+    // Every tool that declares a UI linkage must point at a listed resource
+    // (no dangling _meta.ui.resourceUri that 404s on resources/read).
+    const linkedByTools = new Set();
+    for (const tool of TOOL_REGISTRY) {
+      if (tool._uiResourceUri) {
+        linkedByTools.add(tool._uiResourceUri);
+        assert.ok(
+          listedUiUris.has(tool._uiResourceUri),
+          `tool "${tool.name}" links _uiResourceUri "${tool._uiResourceUri}" but resources/list does not advertise it`,
+        );
+        // And the read must actually resolve (public, static template).
+        const readRes = await handler(envKeyReq(readBody(tool._uiResourceUri)));
+        const readBodyJson = await readRes.json();
+        assert.equal(readBodyJson.error, undefined,
+          `resources/read of "${tool._uiResourceUri}" (linked by ${tool.name}) must resolve`);
+      }
+    }
+
+    // And every advertised ui:// resource must be linked by at least one tool
+    // — an orphan app shell no tool can trigger is dead surface.
+    for (const uri of listedUiUris) {
+      assert.ok(linkedByTools.has(uri),
+        `ui:// resource "${uri}" is advertised but no tool references it via _uiResourceUri`);
+    }
+  });
+
+  // -------------------------------------------------------------------------
+  // MCP Apps fleet-wide quality — the orank view-quality / view-csp signals
+  // asserted for country-risk above must hold for EVERY widget in the fleet,
+  // so a future app shell (or a shared-shell edit) can't silently regress the
+  // CSP / dark-mode / bridge contract. Generalises the single-widget check to
+  // the whole ui:// registry read back off the wire.
+  // -------------------------------------------------------------------------
+  it('FLEET: every ui:// shell carries the orank quality signals (DOCTYPE, color-scheme, 4-category CSP, bridge, no secrets)', async () => {
+    const listRes = await handler(envKeyReq({ jsonrpc: '2.0', id: 11, method: 'resources/list', params: {} }));
+    const listBody = await listRes.json();
+    const uiUris = listBody.result.resources.map((r) => r.uri).filter((u) => u.startsWith('ui://'));
+    assert.ok(uiUris.length >= 5, `expected the interactive-dashboard fleet (>=5 widgets), got ${uiUris.length}`);
+
+    for (const uri of uiUris) {
+      const res = await handler(envKeyReq(readBody(uri)));
+      const c = (await res.json()).result.contents[0];
+      const html = c.text;
+
+      // ui-quality + view-domain.
+      assert.match(html, /^<!DOCTYPE html>/, `${uri}: must open with an uppercase <!DOCTYPE html>`);
+      assert.match(html, /<meta\s+name="color-scheme"\s+content="light dark">/, `${uri}: must declare color-scheme`);
+      assert.doesNotMatch(html, /wm_[a-f0-9]{40}|X-WorldMonitor-Key|Bearer\s+[A-Za-z0-9]/, `${uri}: must not hardcode secrets`);
+      // The TS template interpolation must be fully resolved — no leaked `${` markers.
+      assert.doesNotMatch(html, /\$\{/, `${uri}: unresolved template placeholder leaked into served HTML`);
+
+      // view-csp: all four required directive categories, scoped (not `*`).
+      const cspMatch = html.match(/<meta\s+http-equiv="Content-Security-Policy"\s+content="([^"]+)">/);
+      assert.ok(cspMatch, `${uri}: must carry a <meta http-equiv CSP> tag`);
+      const csp = cspMatch[1];
+      assert.match(csp, /default-src\s+'none'/, `${uri}: default-src must be 'none'`);
+      assert.match(csp, /connect-src[^;]*worldmonitor\.app/, `${uri}: connect-src must include the MCP origin`);
+      // frame-ancestors in a <meta> CSP is ADVISORY — browsers enforce it only
+      // via an HTTP response header, and a ui:// shell is delivered as a
+      // JSON-RPC string the host injects into its own sandboxed iframe (no HTTP
+      // document, so no header to carry it). We assert its presence as a
+      // declarative host/scanner signal of intended embedders, NOT as
+      // browser-enforced clickjacking protection (the real embedding boundary
+      // is the host sandbox + the bridge's event.source === parent check).
+      assert.match(csp, /frame-ancestors[^;]*https:\/\/chatgpt\.com/, `${uri}: must declare chatgpt.com in frame-ancestors (advisory embedder signal)`);
+      assert.match(csp, /frame-ancestors[^;]*https:\/\/claude\.ai/, `${uri}: must declare claude.ai in frame-ancestors (advisory embedder signal)`);
+      assert.match(csp, /form-action\s+'none'/, `${uri}: form-action must be scoped`);
+      assert.match(csp, /base-uri\s+'none'/, `${uri}: base-uri must be scoped`);
+      assert.match(csp, /(img|script|style)-src/, `${uri}: img/script/style-src must be present`);
+      assert.doesNotMatch(csp, /default-src\s+\*/, `${uri}: must not use a permissive default-src *`);
+
+      // MCP Apps postMessage bridge handshake must be implemented.
+      assert.match(html, /ui\/initialize/, `${uri}: must implement the ui/initialize handshake`);
+      assert.match(html, /ui\/notifications\/tool-result/, `${uri}: must consume tool-result notifications`);
+      assert.match(html, /ui\/notifications\/size-changed/, `${uri}: must report size to the host`);
+
+      // Spec _meta.ui.csp must mirror the HTML connect-src and keep the other
+      // allowlists empty (the fleet's shared secure default).
+      assert.deepEqual(c._meta?.ui?.csp?.connectDomains,
+        ['https://worldmonitor.app', 'https://www.worldmonitor.app'],
+        `${uri}: _meta.ui.csp.connectDomains must mirror the HTML connect-src`);
+      assert.deepEqual(c._meta?.ui?.csp?.resourceDomains, [], `${uri}: resourceDomains must be empty`);
+      assert.deepEqual(c._meta?.ui?.csp?.frameDomains, [], `${uri}: frameDomains must be empty`);
+      assert.deepEqual(c._meta?.ui?.csp?.baseUriDomains, [], `${uri}: baseUriDomains must be empty`);
+    }
+  });
+
+  // -------------------------------------------------------------------------
+  // Soft-error envelopes must surface a VISIBLE message, not a blank/empty-
+  // success dashboard. A successful tools/call can carry an error sentinel
+  // instead of data — { _budget_exceeded, ... } when the tool output exceeds
+  // its byte budget, or { _jmespath_error, ... } on a bad projection. The
+  // shared shell's safeRender detects these before renderData and routes them
+  // to showError (hides #card, fills #empty). Guarded on the served HTML so a
+  // future shell edit can't silently drop the branch.
+  // -------------------------------------------------------------------------
+  it('FLEET: shared-shell widgets surface soft-error envelopes (_budget_exceeded / _jmespath_error) instead of rendering blank success', async () => {
+    const shellWidgets = [
+      'ui://worldmonitor/world-brief.html',
+      'ui://worldmonitor/country-brief.html',
+      'ui://worldmonitor/market-radar.html',
+      'ui://worldmonitor/chokepoint-monitor.html',
+      'ui://worldmonitor/news-intelligence.html',
+      'ui://worldmonitor/conflict-events.html',
+      'ui://worldmonitor/natural-disasters.html',
+      'ui://worldmonitor/prediction-markets.html',
+      'ui://worldmonitor/forecasts.html',
+    ];
+    for (const uri of shellWidgets) {
+      const res = await handler(envKeyReq(readBody(uri)));
+      const html = (await res.json()).result.contents[0].text;
+      assert.match(html, /function softError/, `${uri}: must define a softError() detector`);
+      assert.match(html, /_budget_exceeded/, `${uri}: must detect the _budget_exceeded soft-error envelope`);
+      assert.match(html, /_jmespath_error/, `${uri}: must detect the _jmespath_error soft-error envelope`);
+      assert.match(html, /function showError/, `${uri}: must route soft errors to a visible showError() path`);
+      // The detector MUST run before renderData in safeRender — otherwise a
+      // blank/empty-success dashboard renders before the error is caught.
+      assert.match(html, /softError\(data\)[\s\S]*renderData\(data\)/,
+        `${uri}: safeRender must check softError(data) before calling renderData(data)`);
+    }
+  });
+
+  // -------------------------------------------------------------------------
+  // Execute the five expansion widgets against real host tool-result messages.
+  // Static shell checks cannot catch field-name drift or the dispatcher's
+  // `summary:true` array shape ({ count, sample }), because both failures still
+  // leave perfectly valid-looking HTML and bridge source behind.
+  // -------------------------------------------------------------------------
+  it('EXPANSION WIDGETS: execute authoritative payloads and summary samples for all five renderers', async () => {
+    const cases = [
+      {
+        uri: 'ui://worldmonitor/news-intelligence.html',
+        hostId: 'list',
+        raw: { data: { insights: { topStories: [{
+          primaryTitle: 'Port disruption expands', primarySource: 'MIIT (China)',
+          sourceProvenance: {
+            risk: 'high', type: 'gov', riskDeclared: true, typeDeclared: true,
+            riskReviewed: true, typeReviewed: true,
+            stateAffiliated: 'China',
+          },
+          category: 'security', threatLevel: 'high', isAlert: true, countryCode: 'DE',
+        }] } } },
+        summary: { data: { insights: { topStories: { count: 1, sample: [{
+          primaryTitle: 'Summary news headline', primarySource: 'Unreviewed Source',
+          sourceProvenance: {
+            risk: 'unknown', type: 'unknown', riskDeclared: false, typeDeclared: false,
+            riskReviewed: false, typeReviewed: false,
+          },
+          category: 'politics',
+        }] } } } },
+        rawTokens: [/Port disruption expands/, /MIIT \(China\)/, /Official government source: China/, /Alert/, /Germany/],
+        summaryTokens: [/Summary news headline/, /Unreviewed Source/, /\? Unreviewed/],
+      },
+      {
+        uri: 'ui://worldmonitor/conflict-events.html',
+        hostId: 'list',
+        raw: { data: { 'ucdp-events': { events: [{
+          sideA: 'Government forces', sideB: 'Armed group', country: 'Sudan',
+          violenceType: 'UCDP_VIOLENCE_TYPE_STATE_BASED', dateStart: '2026-07-01', deathsBest: 12,
+        }] } } },
+        summary: { data: { 'ucdp-events': { events: { count: 1, sample: [{
+          sideA: 'Summary side A', sideB: 'Summary side B', country: 'Lebanon', deathsBest: 3,
+        }] } } } },
+        rawTokens: [/Government forces vs Armed group/, /Sudan/, /State-based/, /12 deaths/],
+        summaryTokens: [/Summary side A vs Summary side B/, /Lebanon/, /3 deaths/],
+      },
+      {
+        uri: 'ui://worldmonitor/natural-disasters.html',
+        hostId: 'groups',
+        raw: { data: {
+          earthquakes: { earthquakes: [{ magnitude: 5.4, place: 'Aegean Sea', occurredAt: '2026-07-02T00:00:00Z' }] },
+          fires: { fireDetections: [{
+            confidence: 'FIRE_CONFIDENCE_HIGH', region: 'Attica', brightness: 337,
+            location: { latitude: 37.98, longitude: 23.72 },
+          }] },
+        } },
+        summary: { data: {
+          earthquakes: { earthquakes: { count: 1, sample: [{ magnitude: 4.8, place: 'Summary quake', occurredAt: 1_784_000_000_000 }] } },
+          fires: { fireDetections: { count: 1, sample: [{
+            confidence: 'FIRE_CONFIDENCE_NOMINAL', region: 'Summary fire', brightness: 301,
+            location: { latitude: 1, longitude: 2 },
+          }] } },
+        } },
+        rawTokens: [/Earthquakes/, /M5\.4/, /Aegean Sea/, /Active Wildfires \(1\)/, /High/, /Attica/, /brightness 337/],
+        summaryTokens: [/M4\.8/, /Summary quake/, /Nominal/, /Summary fire/, /brightness 301/],
+      },
+      {
+        uri: 'ui://worldmonitor/prediction-markets.html',
+        hostId: 'groups',
+        raw: { data: { 'markets-bootstrap': {
+          geopolitical: [{ title: 'Ceasefire by September?', yesPrice: 73, source: 'Polymarket' }],
+          tech: [], finance: [],
+        } } },
+        summary: { data: { 'markets-bootstrap': {
+          geopolitical: { count: 1, sample: [{ title: 'Summary market?', yesPrice: 61, source: 'Kalshi' }] },
+          tech: { count: 0, sample: [] }, finance: { count: 0, sample: [] },
+        } } },
+        rawTokens: [/Ceasefire by September\?/, /73%/, /Polymarket/],
+        summaryTokens: [/Summary market\?/, /61%/, /Kalshi/],
+      },
+      {
+        uri: 'ui://worldmonitor/forecasts.html',
+        hostId: 'list',
+        raw: { data: { predictions: { predictions: [{
+          title: 'Oil remains above $70', probability: 0.42, domain: 'energy', region: 'Global',
+        }] } } },
+        summary: { data: { predictions: { predictions: { count: 1, sample: [{
+          title: 'Summary forecast', probability: 67, domain: 'economy', region: 'MENA',
+        }] } } } },
+        rawTokens: [/Oil remains above \$70/, /42%/, /energy/, /Global/],
+        summaryTokens: [/Summary forecast/, /67%/, /economy/, /MENA/],
+      },
+    ];
+
+    for (const entry of cases) {
+      const res = await handler(envKeyReq(readBody(entry.uri)));
+      const html = (await res.json()).result.contents[0].text;
+      const rawView = mountWidgetHtml(html);
+      rawView.sendToolResult(entry.raw);
+      const rawText = rawView.text(entry.hostId);
+      for (const token of entry.rawTokens) assert.match(rawText, token, `${entry.uri}: authoritative payload token ${token}`);
+
+      const summaryView = mountWidgetHtml(html);
+      summaryView.sendToolResult(entry.summary);
+      const summaryText = summaryView.text(entry.hostId);
+      for (const token of entry.summaryTokens) assert.match(summaryText, token, `${entry.uri}: summary sample token ${token}`);
+    }
+  });
+
+  it('EXPANSION WIDGETS: probability nulls remain unknown and visual ranges clamp safely', async () => {
+    const payloads = [
+      {
+        uri: 'ui://worldmonitor/prediction-markets.html', hostId: 'groups',
+        payload: { data: { 'markets-bootstrap': { geopolitical: [
+          { title: 'Unknown market', yesPrice: null },
+          { title: 'Low outlier', yesPrice: -5 },
+          { title: 'High outlier', yesPrice: 130 },
+        ] } } },
+      },
+      {
+        uri: 'ui://worldmonitor/forecasts.html', hostId: 'list',
+        payload: { data: { predictions: { predictions: [
+          { title: 'Unknown forecast', probability: null },
+          { title: 'Fraction forecast', probability: 0.25 },
+          { title: 'High forecast', probability: 140 },
+        ] } } },
+      },
+    ];
+    for (const entry of payloads) {
+      const res = await handler(envKeyReq(readBody(entry.uri)));
+      const view = mountWidgetHtml((await res.json()).result.contents[0].text);
+      view.sendToolResult(entry.payload);
+      const text = view.text(entry.hostId);
+      assert.match(text, /Unknown (market|forecast)—/, `${entry.uri}: null probability must render as unknown`);
+      assert.doesNotMatch(text, /Unknown (market|forecast)0%/, `${entry.uri}: null must not coerce to a definite zero`);
+      const widths = view.nodes(entry.hostId)
+        .filter((node) => node.tagName === 'SPAN' && typeof node.style.width === 'string')
+        .map((node) => node.style.width);
+      assert.ok(widths.includes('100%'), `${entry.uri}: probability bars must clamp values above 100`);
+      if (entry.uri.includes('prediction-markets')) assert.ok(widths.includes('0%'), `${entry.uri}: probability bars must clamp negative values to zero`);
+      else assert.ok(widths.includes('25%'), `${entry.uri}: fractional forecast probability must scale to 0-100`);
+    }
+  });
+
+  it('conflict-events widget distinguishes byte-truncated responses from complete results', async () => {
+    const res = await handler(envKeyReq(readBody('ui://worldmonitor/conflict-events.html')));
+    const html = (await res.json()).result.contents[0].text;
+    const payload = {
+      data: {
+        'ucdp-events': { events: [{ sideA: 'Side A', sideB: 'Side B' }] },
+        partial: true,
+        truncation: {
+          reason: 'output_budget',
+          original_event_count: 1000,
+          returned_event_count: 375,
+        },
+      },
+    };
+
+    const partialView = mountWidgetHtml(html);
+    partialView.sendToolResult(payload);
+    assert.match(partialView.text('foot'), /Source response includes 375 of 1,000 events \(output limit\)\./);
+
+    const completeView = mountWidgetHtml(html);
+    completeView.sendToolResult({ data: { 'ucdp-events': { events: [] } } });
+    assert.doesNotMatch(completeView.text('foot'), /output limit/i, 'complete responses must not show truncation copy');
+  });
+
+  it('EXPANSION WIDGETS: hostile tool text stays literal textContent in all five renderers', async () => {
+    const hostile = '<img src=x onerror="globalThis.pwned=true">';
+    const cases = [
+      {
+        uri: 'ui://worldmonitor/news-intelligence.html', hostId: 'list',
+        payload: { data: { insights: { topStories: [{ primaryTitle: hostile, primarySource: hostile }] } } },
+      },
+      {
+        uri: 'ui://worldmonitor/conflict-events.html', hostId: 'list',
+        payload: { data: { 'ucdp-events': { events: [{ sideA: hostile, sideB: 'Other side' }] } } },
+      },
+      {
+        uri: 'ui://worldmonitor/natural-disasters.html', hostId: 'groups',
+        payload: { data: {
+          earthquakes: { earthquakes: [{ place: hostile, magnitude: 4, occurredAt: 0 }] },
+          fires: { fireDetections: [] },
+        } },
+      },
+      {
+        uri: 'ui://worldmonitor/prediction-markets.html', hostId: 'groups',
+        payload: { data: { 'markets-bootstrap': { geopolitical: [{ title: hostile, yesPrice: 50 }] } } },
+      },
+      {
+        uri: 'ui://worldmonitor/forecasts.html', hostId: 'list',
+        payload: { data: { predictions: { predictions: [{ title: hostile, probability: 0.5 }] } } },
+      },
+    ];
+
+    for (const entry of cases) {
+      const res = await handler(envKeyReq(readBody(entry.uri)));
+      const view = mountWidgetHtml((await res.json()).result.contents[0].text);
+      view.sendToolResult(entry.payload);
+      assert.match(view.text(entry.hostId), /<img src=x onerror="globalThis\.pwned=true">/,
+        `${entry.uri}: hostile markup must remain visible literal text`);
+      assert.equal(view.created.some((node) => node.tagName === 'IMG' || node.tagName === 'SCRIPT'), false,
+        `${entry.uri}: tool payload must not manufacture executable DOM nodes`);
+    }
+  });
+
+  it('MULTI-CACHE WIDGETS: missing labels show unavailable while present empty lists show genuine empty copy', async () => {
+    const cases = [
+      {
+        uri: 'ui://worldmonitor/news-intelligence.html', hostId: 'list',
+        missing: { data: { 'gdelt-intel': {} } },
+        empty: { data: { insights: { topStories: [] } } },
+        emptyCopy: /No news stories available\./,
+      },
+      {
+        uri: 'ui://worldmonitor/conflict-events.html', hostId: 'list',
+        missing: { data: { acled: {} } },
+        empty: { data: { 'ucdp-events': { events: [] } } },
+        emptyCopy: /No conflict events available\./,
+      },
+      {
+        uri: 'ui://worldmonitor/natural-disasters.html', hostId: 'groups',
+        missing: { data: { fires: { fireDetections: [] } } },
+        empty: { data: { earthquakes: { earthquakes: [] }, fires: { fireDetections: [] } } },
+        emptyCopy: /No natural-hazard events available\./,
+      },
+    ];
+
+    for (const entry of cases) {
+      const res = await handler(envKeyReq(readBody(entry.uri)));
+      const html = (await res.json()).result.contents[0].text;
+      const missingView = mountWidgetHtml(html);
+      missingView.sendToolResult(entry.missing);
+      const missingText = missingView.text(entry.hostId);
+      assert.match(missingText, /unavailable/i, `${entry.uri}: a missing cache label must be visibly unavailable`);
+      assert.doesNotMatch(missingText, entry.emptyCopy, `${entry.uri}: a cache miss must not masquerade as genuine empty data`);
+
+      const emptyView = mountWidgetHtml(html);
+      emptyView.sendToolResult(entry.empty);
+      const emptyText = emptyView.text(entry.hostId);
+      assert.match(emptyText, entry.emptyCopy, `${entry.uri}: a present empty list must retain genuine-empty copy`);
+      assert.doesNotMatch(emptyText, /unavailable/i, `${entry.uri}: genuine empty data must not be called unavailable`);
+    }
+  });
+
+  // -------------------------------------------------------------------------
+  // The country-brief widget must title from the fields get_country_brief
+  // actually returns. The backing get-country-intel-brief handler emits
+  // CAMELCASE identity (`countryCode` + resolved `countryName`), NOT the
+  // snake_case `country_code` the MCP outputSchema documents — so a widget that
+  // reads only `country_code` leaves the title stuck at generic "Country Brief".
+  // -------------------------------------------------------------------------
+  it('country-brief widget resolves its title from the camelCase countryName / countryCode fields the tool returns', async () => {
+    const res = await handler(envKeyReq(readBody('ui://worldmonitor/country-brief.html')));
+    const html = (await res.json()).result.contents[0].text;
+    assert.match(html, /data\.countryName/, 'must prefer the resolved countryName field');
+    assert.match(html, /data\.countryCode/, 'must resolve the camelCase countryCode field');
+  });
+
+  it('resources/templates/list returns the three data-bearing URI templates', async () => {
+    const res = await handler(envKeyReq({ jsonrpc: '2.0', id: 3, method: 'resources/templates/list', params: {} }));
+    assert.equal(res.status, 200);
+    const body = await res.json();
+    assert.ok(Array.isArray(body.result?.resourceTemplates), 'result.resourceTemplates must be an array');
+
+    const expectedTemplates = [
+      'worldmonitor://countries/{iso2}/risk',
+      'worldmonitor://chokepoints/{slug}/status',
+      'worldmonitor://markets/{symbol}/quote',
+    ];
+    const actualTemplates = body.result.resourceTemplates.map((r) => r.uriTemplate);
+    assert.deepEqual(actualTemplates, expectedTemplates,
+      'resource template URIs and order must match the documented set');
+
+    for (const r of body.result.resourceTemplates) {
+      assert.equal(typeof r.uriTemplate, 'string', `template ${r.uriTemplate}: uriTemplate must be a string`);
+      assert.match(r.uriTemplate, /\{[a-z0-9]+\}/i, `template ${r.uriTemplate}: must contain a {placeholder}`);
+      assert.equal(typeof r.name, 'string', `template ${r.uriTemplate}: name must be a string`);
+      assert.equal(typeof r.description, 'string', `template ${r.uriTemplate}: description must be a string`);
+      assert.equal(r.mimeType, 'application/json', `template ${r.uriTemplate}: mimeType must be application/json`);
+      // Internal authoring fields must NOT leak via resources/templates/list.
+      assert.equal(r.tool, undefined, `template ${r.uriTemplate}: internal "tool" must not leak`);
+      assert.equal(r.paramExtractor, undefined, `template ${r.uriTemplate}: internal "paramExtractor" must not leak`);
+      assert.equal(r.freshnessWrap, undefined, `template ${r.uriTemplate}: internal "freshnessWrap" must not leak`);
+    }
+  });
+
+  // -------------------------------------------------------------------------
+  // orank mcp-resource-quality — every resources/list entry must resources/read
+  // cleanly for an ANONYMOUS caller (no credentials). This is the exact probe
+  // an agent-readiness scanner runs; a 401 here is the failure it reports.
+  // -------------------------------------------------------------------------
+  it('ANON: every resources/list entry reads cleanly without credentials (orank mcp-resource-quality)', async () => {
+    const listRes = await handler(anonReq({ jsonrpc: '2.0', id: 1, method: 'resources/list', params: {} }));
+    assert.equal(listRes.status, 200, 'anonymous resources/list must be public');
+    const listBody = await listRes.json();
+    const uris = listBody.result.resources.map((r) => r.uri);
+    assert.ok(uris.length >= 1, 'resources/list must advertise at least one resource');
+
+    for (const uri of uris) {
+      const res = await handler(anonReq(readBody(uri)));
+      assert.equal(res.status, 200, `anonymous resources/read ${uri} must return 200, got ${res.status}`);
+      const body = await res.json();
+      assert.equal(body.error, undefined,
+        `anonymous resources/read ${uri} must not error, got ${JSON.stringify(body.error)}`);
+      const c = body.result?.contents?.[0];
+      assert.ok(c, `resources/read ${uri} must return a content entry`);
+      // Mixed catalog: concrete DATA resources are application/json; the ui://
+      // shell is text/html;profile=mcp-app. orank requires a valid declared
+      // mimeType + non-empty content for every entry.
+      assert.ok(typeof c.mimeType === 'string' && c.mimeType.length > 0,
+        `resources/read ${uri}: must declare a mimeType`);
+      assert.ok(typeof c.text === 'string' && c.text.length > 0, `resources/read ${uri}: content must be non-empty`);
+      if (c.mimeType === 'application/json') JSON.parse(c.text); // valid JSON for the declared type
     }
   });
 
@@ -422,11 +1119,10 @@ describe('api/mcp.ts — resources capability + stability + auth-symmetry', () =
       `auth symmetry: tools/call counter delta (${pipeT.count}) must equal resources/read counter delta (${pipeR.count})`);
   });
 
-  it('Pro resources/read on cache-tool-backed URIs (markets, chokepoints, seed-meta) also increments counter by 1 each', async () => {
+  it('Pro resources/read on data-bearing template URIs (markets, chokepoints) increments counter by 1 each', async () => {
     const uris = [
       'worldmonitor://markets/AAPL/quote',
       'worldmonitor://chokepoints/suez/status',
-      'worldmonitor://seed-meta/freshness',
     ];
     for (const uri of uris) {
       const { deps, pipe } = makeProDeps({ pipelineOpts: { initialCount: 0 } });
@@ -436,6 +1132,58 @@ describe('api/mcp.ts — resources capability + stability + auth-symmetry', () =
         `resources/read ${uri} should succeed, got error: ${JSON.stringify(body.error)}`);
       assert.equal(pipe.count, 1,
         `${uri} MUST increment Pro counter by exactly 1, got ${pipe.count}`);
+    }
+  });
+
+  it('PUBLIC seed-meta/freshness resources/read is quota-exempt (metadata-class, mirrors resources/list) even for Pro', async () => {
+    const { deps, pipe } = makeProDeps({ pipelineOpts: { initialCount: 0 } });
+    const res = await mcpHandler(proReq('POST', readBody('worldmonitor://seed-meta/freshness')), deps);
+    const body = await res.json();
+    assert.equal(body.error, undefined, `should succeed, got error: ${JSON.stringify(body.error)}`);
+    assert.equal(pipe.count, 0,
+      'seed-meta/freshness is a metadata-only freshness probe — it must NOT consume the Pro daily quota');
+    // Envelope-only content survives the public direct-read path.
+    const payload = JSON.parse(body.result.contents[0].text);
+    assert.equal(Object.keys(payload).sort().join(','), 'cached_at,stale',
+      'public freshness read must return exactly {cached_at, stale}');
+  });
+
+  it('ANON seed-meta/freshness resources/read succeeds (no credentials, no quota)', async () => {
+    const res = await handler(anonReq(readBody('worldmonitor://seed-meta/freshness')));
+    assert.equal(res.status, 200, 'anonymous public-resource read must return 200');
+    const body = await res.json();
+    assert.equal(body.error, undefined, `anonymous read must not error: ${JSON.stringify(body.error)}`);
+    const payload = JSON.parse(body.result.contents[0].text);
+    assert.equal(typeof payload.stale, 'boolean');
+    assert.equal(typeof payload.cached_at === 'string' || payload.cached_at === null, true);
+  });
+
+  it('ANON resources/read of a data-bearing TEMPLATE instantiation stays gated (401 — no quota bypass)', async () => {
+    // The data-leak / quota-bypass protection: only concrete PUBLIC resources
+    // are anon-readable. A template instantiation (country risk) requires auth.
+    const res = await handler(anonReq(readBody('worldmonitor://countries/de/risk')));
+    assert.equal(res.status, 401, 'anonymous read of a data-bearing template must be 401');
+    assert.ok(
+      res.headers.get('WWW-Authenticate')?.includes('Bearer'),
+      'gated resource read must advertise WWW-Authenticate: Bearer',
+    );
+  });
+
+  it('a PUBLIC resource whose read() throws surfaces a clean -32603 (contract enforced at the dispatcher boundary)', async () => {
+    // The PublicResourceDef `read` "MUST be robust" contract is documentation;
+    // the dispatcher enforces it so a future non-robust reader returns -32603
+    // rather than bubbling an unhandled rejection through mcpHandler to the edge.
+    const def = PUBLIC_RESOURCE_REGISTRY[0];
+    const originalRead = def.read;
+    def.read = async () => { throw new Error('simulated reader failure'); };
+    try {
+      const res = await handler(anonReq(readBody(def.uri)));
+      assert.equal(res.status, 200, 'JSON-RPC errors ride inside HTTP 200');
+      const body = await res.json();
+      assert.equal(body.error?.code, -32603,
+        'a throwing public reader must surface -32603, not an unhandled rejection');
+    } finally {
+      def.read = originalRead;
     }
   });
 
@@ -461,6 +1209,22 @@ describe('api/mcp.ts — resources capability + stability + auth-symmetry', () =
     assert.equal(pipe.count, 0, 'resources/list is metadata-class — must NOT count toward daily quota');
   });
 
+  it('Pro resources/read of the ui:// shell does NOT increment the daily-quota counter (static template, quota-exempt)', async () => {
+    // Unlike a DATA resources/read (which reserves against the 50/day Pro cap
+    // symmetrically with tools/call), a ui:// read returns a static, data-free
+    // app shell and spends no quota — the load-bearing distinction that lets
+    // an unauthenticated host fetch the shell to render it.
+    const { deps, pipe } = makeProDeps({ pipelineOpts: { initialCount: 0 } });
+    const res = await mcpHandler(
+      proReq('POST', readBody('ui://worldmonitor/country-risk.html')),
+      deps,
+    );
+    const body = await res.json();
+    assert.equal(body.error, undefined, `ui:// read should succeed, got: ${JSON.stringify(body.error)}`);
+    assert.equal(body.result.contents[0].mimeType, 'text/html;profile=mcp-app');
+    assert.equal(pipe.count, 0, 'ui:// resources/read is quota-exempt — must NOT count toward the Pro daily cap');
+  });
+
   it('Pro resources/read returns -32029 when the daily quota is exhausted (identical to tools/call)', async () => {
     // Pre-seed the counter at the cap so the next INCR rejects.
     const { deps, pipe } = makeProDeps({ pipelineOpts: { initialCount: 50 } });
@@ -473,6 +1237,49 @@ describe('api/mcp.ts — resources capability + stability + auth-symmetry', () =
     assert.equal(body.error?.code, -32029, 'cap-exceeded must use the -32029 quota code');
     assert.equal(pipe.count, 50,
       'counter must return to the cap after the rejected reservation rolls back (initialCount=50, no net change)');
+  });
+
+  it('auth symmetry extends to the PLAN limit: a Pro Business read is capped at 250, not 50', async () => {
+    // The plan-driven allowance (2026-07-25-001 U3) is resolved by the context
+    // pre-check and threaded through buildResourceResponse into the dispatcher.
+    // If that thread is dropped, a resources/read silently falls back to the
+    // 50/day default while the equivalent tools/call allows 250 — the exact
+    // asymmetry the auth-symmetry contract above exists to forbid, just
+    // pointing the other way (under-serving a paying customer).
+    const proBusiness = async () => ({
+      planKey: 'pro_business_monthly',
+      features: {
+        tier: 1,
+        mcpAccess: true,
+        planLimits: {
+          apiRequestsPerDay: 0,
+          apiBurstRequestsPerMinute: 0,
+          mcpCallsPerDay: 250,
+          mcpBurstRequestsPerMinute: 60,
+        },
+      },
+      validUntil: Date.now() + 86_400_000,
+    });
+
+    const { deps, pipe } = makeProDeps({
+      pipelineOpts: { initialCount: 60 },
+      getEntitlements: proBusiness,
+    });
+    const res = await mcpHandler(proReq('POST', readBody('worldmonitor://countries/de/risk')), deps);
+    const body = await res.json();
+    assert.equal(body.error, undefined, `read at count 60 must succeed on a 250/day plan, got: ${JSON.stringify(body.error)}`);
+    assert.equal(pipe.count, 61);
+
+    const { deps: depsCapped, pipe: pipeCapped } = makeProDeps({
+      pipelineOpts: { initialCount: 250 },
+      getEntitlements: proBusiness,
+    });
+    const capped = await mcpHandler(proReq('POST', readBody('worldmonitor://countries/de/risk')), depsCapped);
+    assert.equal(capped.status, 429, 'the 251st read must still hit the plan cap');
+    const cappedBody = await capped.json();
+    assert.equal(cappedBody.error?.code, -32029);
+    assert.match(cappedBody.error.message, /\(250\/day\)/, 'the re-emitted inner message must quote the plan limit');
+    assert.equal(pipeCapped.count, 250);
   });
 
   it('cap-exhausted resources/read forwards Retry-After header (parity with tools/call)', async () => {
@@ -560,13 +1367,21 @@ describe('api/mcp.ts — resources capability + stability + auth-symmetry', () =
   // -------------------------------------------------------------------------
   // Tool-existence parity (every resource.tool exists in TOOL_REGISTRY)
   // -------------------------------------------------------------------------
-  it('every RESOURCE_REGISTRY entry references a tool that exists in TOOL_REGISTRY', () => {
+  it('every TEMPLATE_RESOURCE_REGISTRY entry references a tool that exists in TOOL_REGISTRY', () => {
     const toolNames = new Set(TOOL_REGISTRY.map((t) => t.name));
-    for (const r of RESOURCE_REGISTRY) {
+    for (const r of TEMPLATE_RESOURCE_REGISTRY) {
       assert.ok(
         toolNames.has(r.tool),
-        `resource "${r.uri}" references unknown tool "${r.tool}". Known: [${[...toolNames].sort().join(', ')}]`,
+        `resource "${r.uriTemplate}" references unknown tool "${r.tool}". Known: [${[...toolNames].sort().join(', ')}]`,
       );
+    }
+  });
+
+  it('PUBLIC_RESOURCE_REGISTRY entries are concrete (no {template}) and expose a read() function', () => {
+    assert.ok(PUBLIC_RESOURCE_REGISTRY.length >= 1, 'at least one public resource must exist');
+    for (const r of PUBLIC_RESOURCE_REGISTRY) {
+      assert.doesNotMatch(r.uri, /[{}]/, `public resource ${r.uri} must be a concrete URI`);
+      assert.equal(typeof r.read, 'function', `public resource ${r.uri} must expose a read() function`);
     }
   });
 

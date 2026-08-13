@@ -4,16 +4,16 @@ description: "A practical blueprint for monitoring chokepoints, port activity, e
 metaTitle: "Supply Chain Early Warning Dashboard | WorldMonitor API"
 keywords: "supply chain early warning dashboard, supply chain risk API, chokepoint monitoring API, geopolitical supply chain risk, port disruption monitoring"
 audience: "Supply chain teams, logistics analysts, procurement leaders, data engineers"
-heroImage: "/blog/og/supply-chain-early-warning-dashboard-worldmonitor-api.png"
+heroImage: "/blog/images/blog/supply-chain-early-warning-dashboard-worldmonitor-api.jpg"
 pubDate: "2026-06-10"
-modifiedDate: "2026-06-13"
+modifiedDate: "2026-07-22"
 ---
 
 A supply chain early warning dashboard should answer one question before the weekly operations meeting: which routes, commodities, suppliers, or countries need attention now?
 
 WorldMonitor is useful here because it does not treat supply chain risk as a single feed. It connects maritime chokepoints, port activity, fuel shortages, energy disruptions, customs flows, commodity prices, trade policy, natural disasters, conflict events, and country risk into one API surface.
 
-This guide gives you a practical dashboard design you can build with the [WorldMonitor API](https://www.worldmonitor.app/docs/api-reference) or the [WorldMonitor MCP server](https://www.worldmonitor.app/docs/mcp-server). For a narrower implementation path, see the tutorial on how to [build a supply-chain early-warning system](/blog/posts/build-supply-chain-early-warning-system-api/), then add alert delivery with the [Slack and Teams alert workflow](/blog/posts/geopolitical-risk-alerts-slack-teams-worldmonitor-api/).
+This guide gives you a practical dashboard design you can build with the [WorldMonitor API](https://www.worldmonitor.app/docs/api-reference) or the [WorldMonitor MCP server](https://www.worldmonitor.app/docs/mcp-overview). For a narrower implementation path, see the tutorial on how to [build a supply-chain early-warning system](/blog/posts/build-supply-chain-early-warning-system-api/), then add alert delivery with the [Slack and Teams alert workflow](/blog/posts/geopolitical-risk-alerts-slack-teams-worldmonitor-api/).
 
 ## The dashboard shape
 
@@ -64,7 +64,7 @@ MCP path:
 }
 ```
 
-REST path: start from the [API reference](https://www.worldmonitor.app/docs/api-reference) or the [MCP-to-REST mapping](https://www.worldmonitor.app/docs/mcp-server#api-coverage) and use the supply-chain and intelligence endpoints behind chokepoint and port activity.
+REST path: start from the [API reference](https://www.worldmonitor.app/docs/api-reference) or the [MCP-to-REST mapping](https://www.worldmonitor.app/docs/mcp-overview#api-coverage) and use the supply-chain and intelligence endpoints behind chokepoint and port activity.
 
 ### 2. Country risk
 
@@ -174,6 +174,10 @@ Before shipping the dashboard internally, check:
 - Alerts are state changes, not every new headline.
 - Route, country, and commodity thresholds are configurable.
 - There is a weekly review of false positives and missed events.
+
+## Primary Supply-Chain Sources
+
+Corroborate trade and route signals with primary datasets such as [UN Comtrade](https://comtradeplus.un.org/) and the EIA's [World Oil Transit Chokepoints](https://www.eia.gov/international/content/analysis/special_topics/World_Oil_Transit_Chokepoints/) analysis. Preserve the reporting date because both trade data and route baselines can be revised.
 
 ## Frequently Asked Questions
 

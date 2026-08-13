@@ -15,7 +15,7 @@
 //     through to the original stub — the brief must always ship.
 //
 // Cache semantics:
-//   - brief:llm:whymatters:v5:{storyHash} — 24h, shared across users
+//   - brief:llm:whymatters:v6:{storyHash} — 24h, shared across users
 //     for the same story. v4 bumped from v3 alongside the F6
 //     date-grounding line: every v3 row was produced from a prompt
 //     with no notion of "today" and may state a fabricated year, so
@@ -38,12 +38,23 @@ import { createHash } from 'node:crypto';
 
 import {
   WHY_MATTERS_SYSTEM,
+  WHY_MATTERS_V1_MAX_CHARS,
+  WHY_MATTERS_V1_MIN_CHARS,
+  WHY_MATTERS_V2_MAX_CHARS,
+  WHY_MATTERS_V2_MIN_CHARS,
   briefDateLine,
   buildWhyMattersUserPrompt,
   hashBriefStory,
+  hasTerminalPunctuation,
   parseWhyMatters,
+  checkLeadGrounding,
+  leadGroundsAgainstStory,
 } from '../../shared/brief-llm-core.js';
-import { sanitizeForPrompt } from '../../server/_shared/llm-sanitize.js';
+
+// #4921: the grounding spine now lives in shared/brief-llm-core.js — re-export
+// for existing consumers of this module.
+export { checkLeadGrounding, leadGroundsAgainstStory };
+import { sanitizeForPrompt, sanitizeForPromptLine } from '../../server/_shared/llm-sanitize.js';
 // Single source of truth for the brief story cap. Both buildDigestPrompt
 // and hashDigestInput must slice to this value or the LLM prose drifts
 // from the rendered story cards (PR #3389 reviewer P1).
@@ -70,12 +81,32 @@ import { MAX_STORIES_PER_USER } from './brief-compose.mjs';
  * @param {{ headline?: string; source?: string; threatLevel?: string; category?: string; country?: string; description?: string }} story
  */
 function sanitizeStoryForPrompt(story) {
+  // Line variant (#5881): every field below is rendered as a single
+  // `Label: value` row in buildStoryDescriptionPrompt's newline-joined block,
+  // so the newline is the delimiter and sanitizeForPrompt -- which preserves a
+  // lone newline for prose -- lets one feed value forge an extra field row.
   return {
-    headline: sanitizeForPrompt(story.headline ?? ''),
-    source: sanitizeForPrompt(story.source ?? ''),
-    threatLevel: sanitizeForPrompt(story.threatLevel ?? ''),
-    category: sanitizeForPrompt(story.category ?? ''),
-    country: sanitizeForPrompt(story.country ?? ''),
+    headline: sanitizeForPromptLine(story.headline ?? ''),
+    source: sanitizeForPromptLine(story.source ?? ''),
+    threatLevel: sanitizeForPromptLine(story.threatLevel ?? ''),
+    category: sanitizeForPromptLine(story.category ?? ''),
+    country: sanitizeForPromptLine(story.country ?? ''),
+    description: sanitizeForPromptLine(story.description ?? ''),
+  };
+}
+
+/**
+ * Sanitize the story shape used by the prose description prompt.
+ * Metadata remains line-safe because it is rendered as labelled rows, while
+ * the RSS description keeps legitimate single newlines for the `Context:`
+ * grounding block. The whyMatters prompt uses sanitizeStoryForPrompt because
+ * its description is also rendered as a single labelled row.
+ *
+ * @param {{ headline?: string; source?: string; threatLevel?: string; category?: string; country?: string; description?: string }} story
+ */
+function sanitizeStoryForDescriptionPrompt(story) {
+  return {
+    ...sanitizeStoryForPrompt(story),
     description: sanitizeForPrompt(story.description ?? ''),
   };
 }
@@ -91,9 +122,10 @@ const DIGEST_PROSE_TTL_SEC = 4 * 60 * 60;
 const STORY_DESCRIPTION_TTL_SEC = 24 * 60 * 60;
 const WHY_MATTERS_CONCURRENCY = 5;
 
-// Pin to openrouter (google/gemini-2.5-flash). Ollama isn't deployed
-// in Railway and groq (llama-3.1-8b) produces noticeably less
-// editorial prose than Gemini Flash.
+// Pin to openrouter (google/gemini-2.5-flash until the #4944 U4 brief-voice
+// cutover, which is gated on the U3 shadow evaluation). Ollama isn't deployed
+// in Railway, and pinning keeps the brief's editorial voice on one model
+// across environments instead of drifting to the groq fallback.
 const BRIEF_LLM_SKIP_PROVIDERS = ['ollama', 'groq'];
 
 // ── whyMatters (per story) ─────────────────────────────────────────────────
@@ -103,15 +135,28 @@ const BRIEF_LLM_SKIP_PROVIDERS = ['ollama', 'groq'];
 // (`api/internal/brief-why-matters.ts`) can import them without pulling in
 // `node:crypto`. See the `shared/` → `scripts/shared/` mirror convention.
 
+function normalizeAnalystWhyMatters(value) {
+  if (typeof value !== 'string') return null;
+  const normalized = value.trim();
+  const minChars = Math.min(WHY_MATTERS_V1_MIN_CHARS, WHY_MATTERS_V2_MIN_CHARS);
+  const maxChars = Math.max(WHY_MATTERS_V1_MAX_CHARS, WHY_MATTERS_V2_MAX_CHARS);
+  if (normalized.length < minChars || normalized.length > maxChars) return null;
+  if (/^story flagged by your sensitivity/i.test(normalized)) return null;
+  return hasTerminalPunctuation(normalized) ? normalized : null;
+}
+
 /**
  * Resolve a `whyMatters` sentence for one story.
  *
- * Three-layer graceful degradation:
+ * Four-layer graceful degradation:
  *   1. `deps.callAnalystWhyMatters(story)` — the analyst-context edge
- *      endpoint (brief:llm:whymatters:v8 cache lives there). Preferred.
- *   2. Legacy direct-Gemini chain: cacheGet (v4) → callLLM → cacheSet.
+ *      endpoint (brief:llm:whymatters:v10 cache lives there). Preferred.
+ *   2. Direct read of the endpoint's v10 envelope cache (#4914) — the
+ *      endpoint CALL can fail while its cached envelope is still valid;
+ *      reusing it avoids a paid duplicate generation.
+ *   3. Legacy direct-Gemini chain: cacheGet (v6) → callLLM → cacheSet.
  *      Runs whenever the analyst call is missing, returns null, or throws.
- *   3. Caller (enrichBriefEnvelopeWithLLM) uses the baseline stub if
+ *   4. Caller (enrichBriefEnvelopeWithLLM) uses the baseline stub if
  *      this function returns null.
  *
  * Returns null on all-layer failure.
@@ -128,23 +173,24 @@ export async function generateWhyMatters(story, deps) {
   // Priority path: analyst endpoint. It owns its own cache and has
   // ALREADY validated the output via parseWhyMatters (gemini path) or
   // parseWhyMattersV2 (analyst path, multi-sentence). We must NOT
-  // re-parse here with the single-sentence v1 parser — that silently
-  // truncates v2's 2–3-sentence output to the first sentence. Trust
-  // the wire shape; only reject an obviously-bad payload (empty, stub
-  // echo, or length outside the legal bounds for either parser).
+  // re-parse here with the narrower v1 parser — v2 intentionally permits
+  // longer multi-sentence output. Trust the wire shape; only reject an
+  // obviously-bad payload (empty, stub
+  // echo, incomplete sentence, or length outside either parser's bounds).
   if (typeof deps.callAnalystWhyMatters === 'function') {
     try {
       const analystOut = await deps.callAnalystWhyMatters(story);
+      const normalized = normalizeAnalystWhyMatters(analystOut);
+      if (normalized) return normalized;
       if (typeof analystOut === 'string') {
-        const trimmed = analystOut.trim();
-        const lenOk = trimmed.length >= 30 && trimmed.length <= 500;
-        const notStub = !/^story flagged by your sensitivity/i.test(trimmed);
-        if (lenOk && notStub) return trimmed;
         console.warn(
-          `[brief-llm] callAnalystWhyMatters → fallback: endpoint returned out-of-bounds or stub (len=${trimmed.length})`,
+          `[brief-llm] callAnalystWhyMatters → fallback: endpoint returned out-of-bounds, stub, or incomplete prose (len=${analystOut.trim().length})`,
         );
       } else {
-        console.warn('[brief-llm] callAnalystWhyMatters → fallback: null/empty response');
+        const responseType = analystOut === null ? 'null' : typeof analystOut;
+        console.warn(
+          `[brief-llm] callAnalystWhyMatters → fallback: endpoint returned no usable string (type=${responseType})`,
+        );
       }
     } catch (err) {
       console.warn(
@@ -152,6 +198,23 @@ export async function generateWhyMatters(story, deps) {
       );
     }
   }
+
+  // #4914: before paying a direct-Gemini generation, check the analyst
+  // endpoint's OWN cache namespace. api/internal/brief-why-matters.ts
+  // stores its envelope at brief:llm:whymatters:v10:{hash} under the same
+  // hashBriefStory identity — when the endpoint CALL failed transiently
+  // (or no endpoint is configured), the story may already have a paid,
+  // validated envelope sitting in Redis. Read-only: this fallback's own
+  // fallback output stays in the legacy v6 namespace below, so the
+  // two prompt contracts never cross-contaminate in the write direction.
+  const storyHash = await hashBriefStory(story);
+  try {
+    const v10 = await deps.cacheGet(`brief:llm:whymatters:v10:${storyHash}`);
+    if (v10 && typeof v10 === 'object') {
+      const normalized = normalizeAnalystWhyMatters(v10.whyMatters);
+      if (normalized) return normalized;
+    }
+  } catch { /* treat as miss */ }
 
   // Fallback path: legacy direct-Gemini chain with the v4 cache.
   // Bumped v3→v4 on 2026-05-14 alongside the F6 date-grounding line:
@@ -168,10 +231,16 @@ export async function generateWhyMatters(story, deps) {
   // persisted on story:track:v1), post-PR carries the per-story
   // Title-Cased EventCategory value. Every v4 cache row is now stale.
   // Bump invalidates them cleanly.
-  const key = `brief:llm:whymatters:v5:${await hashBriefStory(story)}`;
+  //
+  // v5→v6: 2026-07-10 issue #5168. v5 rows were written before the Railway
+  // provider chain rejected finish_reason=length, so an abbreviation-ending
+  // token clip could be cached as an apparently complete sentence. The old
+  // rows carry no completion metadata and cannot be distinguished safely.
+  const key = `brief:llm:whymatters:v6:${storyHash}`;
   try {
     const hit = await deps.cacheGet(key);
-    if (typeof hit === 'string' && hit.length > 0) return hit;
+    const parsedHit = parseWhyMatters(hit);
+    if (parsedHit) return parsedHit;
   } catch { /* cache miss is fine */ }
   // Sanitize story fields before interpolating into the prompt. The analyst
   // endpoint already does this; without it the Railway fallback path was an
@@ -184,6 +253,7 @@ export async function generateWhyMatters(story, deps) {
       temperature: 0.4,
       timeoutMs: 10_000,
       skipProviders: BRIEF_LLM_SKIP_PROVIDERS,
+      stage: 'brief-whymatters-cron',
     });
   } catch {
     return null;
@@ -225,12 +295,27 @@ export function buildStoryDescriptionPrompt(story) {
     && normalise(rawDescription) !== normalise(story.headline ?? '');
   const contextLine = contextUseful ? `Context: ${rawDescription.slice(0, 400)}` : null;
 
+  // Guard at the composition site, not only at the caller (#5881). The
+  // production caller passes sanitizeStoryForPrompt(story), but a builder whose
+  // safety depends on that is one new call site away from a hole -- and these
+  // rows are newline-joined, so one feed newline forges an extra `Key: value`
+  // row the model reads as a real field.
   const lines = [
-    `Headline: ${story.headline}`,
-    `Source: ${story.source}`,
-    `Severity: ${story.threatLevel}`,
-    `Category: ${story.category}`,
-    `Country: ${story.country}`,
+    `Headline: ${sanitizeForPromptLine(story.headline)}`,
+    `Source: ${sanitizeForPromptLine(story.source)}`,
+    `Severity: ${sanitizeForPromptLine(story.threatLevel)}`,
+    `Category: ${sanitizeForPromptLine(story.category)}`,
+    `Country: ${sanitizeForPromptLine(story.country)}`,
+    // NOT line-sanitized, deliberately. This is the one free-prose sink in the
+    // block -- the article body, whose internal newlines are legitimate
+    // grounding text -- and #5857's rule is to keep sanitizeForPrompt on prose.
+    // tests/brief-llm.test.mjs:1788 locks that contract on purpose. It does
+    // leave a residual: Context is composed into the same newline-joined block
+    // as the rows above, so a newline in the body can still forge a trailing
+    // `Key: value` row. Closing that means rendering the body under its own
+    // structural header instead of as a labelled row, which is a prompt-shape
+    // change rather than a sanitizer fix. Flagged in #5881 rather than done
+    // silently here.
     ...(contextLine ? [contextLine] : []),
     '',
     'One editorial sentence describing what happened (not why it matters):',
@@ -307,7 +392,7 @@ export async function generateStoryDescription(story, deps) {
   // is untrusted input; without sanitisation, a hostile feed's
   // `<description>` would be an injection vector. The whyMatters path
   // already does this — keep the two symmetric.
-  const { system, user } = buildStoryDescriptionPrompt(sanitizeStoryForPrompt(story));
+  const { system, user } = buildStoryDescriptionPrompt(sanitizeStoryForDescriptionPrompt(story));
   let text = null;
   try {
     text = await deps.callLLM(system, user, {
@@ -315,6 +400,7 @@ export async function generateStoryDescription(story, deps) {
       temperature: 0.4,
       timeoutMs: 10_000,
       skipProviders: BRIEF_LLM_SKIP_PROVIDERS,
+      stage: 'brief-description-cron',
     });
   } catch {
     return null;
@@ -445,7 +531,7 @@ export function buildDigestPrompt(stories, sensitivity, ctx = {}) {
 
   const lines = stories.slice(0, MAX_STORIES_PER_USER).map((s, i) => {
     const n = String(i + 1).padStart(2, '0');
-    const sev = (s.threatLevel ?? '').toUpperCase();
+    const sev = sanitizeForPromptLine(s.threatLevel ?? '').toUpperCase();
     // Short hash prefix — first 8 chars of digest story hash. Keeps
     // the prompt compact while remaining collision-free for ≤30
     // stories. Stories without a hash fall back to position-based
@@ -453,7 +539,13 @@ export function buildDigestPrompt(stories, sensitivity, ctx = {}) {
     const shortHash = typeof s.hash === 'string' && s.hash.length >= 8
       ? s.hash.slice(0, 8)
       : `p${n}`;
-    return `${n}. [h:${shortHash}] [${sev}] ${s.headline} — ${s.category} · ${s.country} · ${s.source}`;
+    // Sanitize at the composition site, not upstream (#5881): these rows are
+    // newline-joined and the model is asked to key its output off [h:<hash>],
+    // so a feed newline can forge a numbered story row with an attacker-chosen
+    // hash. brief-compose.mjs sanitizes these fields before they get here, but
+    // with sanitizeHeadline/sanitizeForPrompt, both of which keep a lone
+    // newline -- the delimiter guard has to live where the delimiter is.
+    return `${n}. [h:${shortHash}] [${sev}] ${sanitizeForPromptLine(s.headline)} — ${sanitizeForPromptLine(s.category)} · ${sanitizeForPromptLine(s.country)} · ${sanitizeForPromptLine(s.source)}`;
   });
 
   const userParts = [
@@ -478,273 +570,6 @@ export function buildDigestPrompt(stories, sensitivity, ctx = {}) {
 
 // Back-compat alias for tests that import the old constant name.
 export const DIGEST_PROSE_SYSTEM = DIGEST_PROSE_SYSTEM_BASE;
-
-// Shared delimiter regex for tokenising both story headlines (anchor
-// extraction) and synthesis prose (haystack lookup). Same delimiter
-// set on both sides keeps the matching contract symmetric.
-//
-// Unicode quotes (U+2018, U+2019, U+201C, U+201D, U+00B4) are
-// included alongside their ASCII counterparts. News headlines from
-// Reuters/AP/Guardian use U+2019 for possessives ("China's",
-// "Iran's", "DPRK's") and U+201C/U+201D for quoted phrases. Without
-// splitting on them, "China's" becomes one token "china’s" that
-// a lead saying "China" can never match — a false negative that
-// would reject genuinely grounded leads. (PR #3667 review round 2
-// finding #2.)
-const GROUNDING_TOKEN_DELIMS = /[\s,.!?;:()'"‘’“”´\\/—–\-[\]{}]+/;
-
-// Anchor-side stopword list. Story headlines often capitalise
-// titles ("President Trump"), generic actors ("Officials confirmed"),
-// quasi-adjectives ("Senior commander", "Federal court"), and
-// sentence-start filler ("Following the announcement"). Without
-// filtering, these enter storyTokens and a hallucinated lead like
-// "President Biden announced..." passes the lead-anchor check via
-// the shared word "President", then a teaser mentioning a real
-// anchor satisfies the combined threshold — the visible top-of-
-// email lead stays fabricated. (PR #3667 review round 2 finding #1.)
-//
-// Scope rule: only words that are commonly capitalised but do NOT
-// discriminate a story. Specific entity names (people, places,
-// orgs, brands) are NEVER on this list, even when common — "Iran",
-// "Trump", "Israel", "EU", "UN" all stay in. "May" is also
-// deliberately omitted (Theresa May, May Day, May = month all
-// collide on it; safer to keep "may" matchable than to filter it
-// and lose a real anchor).
-//
-// Maintenance heuristic (PR #3667 review round 5 #3): a capitalised
-// token of length ≥4 belongs in this set if it appears in >~10% of
-// real headlines without discriminating between stories. The cheap
-// audit is: dump a week of headlines, tokenise with this same
-// extractAnchorTokens function (with stopwords disabled), count
-// frequencies, and inspect any token in >50 of ~500 headlines that
-// isn't already a known proper noun. The "Prime"/"Chief"/"Cardinal"
-// gaps caught on review rounds 2-3 would each have surfaced from
-// such a frequency audit. Don't try to enumerate exhaustively up
-// front; let production usage drive additions and capture each new
-// ride-along bug class as a regression test.
-const GROUNDING_ANCHOR_STOPWORDS = new Set([
-  // Honorifics / titles
-  'president', 'vice', 'senator', 'minister', 'secretary',
-  'chairman', 'chairwoman', 'spokesman', 'spokeswoman',
-  'director', 'general', 'admiral', 'colonel', 'captain',
-  'mayor', 'governor', 'judge', 'justice', 'doctor',
-  'professor', 'pope', 'rabbi', 'imam', 'sheikh', 'sultan',
-  'emir', 'king', 'queen', 'prince', 'princess',
-  // Round-3 review additions: bigram-leading titles ("Prime
-  // Minister", "Chief Justice", "Cardinal Smith") whose first
-  // word alone passes the cap+length filter and would otherwise
-  // let a hallucinated "Prime Minister Trudeau announced..." lead
-  // ride on a "Prime Minister Netanyahu says..." headline via the
-  // shared "prime" token. PR #3667 review round 3.
-  'prime', 'chief', 'premier', 'chancellor', 'speaker',
-  'ambassador', 'envoy', 'commissioner', 'attorney',
-  'cardinal', 'archbishop', 'monsignor', 'reverend',
-  'pastor', 'bishop', 'lord', 'lady', 'dame',
-  'congressman', 'congresswoman', 'congressperson',
-  'representative', 'delegate', 'baron', 'baroness',
-  // Generic role plurals / institutional collectives
-  'officials', 'officers', 'leaders', 'members', 'people',
-  'forces', 'police', 'troops', 'agents', 'authorities',
-  'sources', 'rebels', 'militants', 'protesters', 'civilians',
-  'residents', 'citizens', 'workers', 'voters',
-  // Headline qualifiers / quasi-adjectives
-  'senior', 'junior', 'former', 'acting', 'deputy', 'assistant',
-  'federal', 'national', 'international', 'global', 'regional',
-  'central', 'local', 'foreign', 'domestic', 'civil', 'public',
-  'private', 'special', 'major', 'armed',
-  // Sentence-start / common filler
-  'after', 'before', 'during', 'while', 'despite', 'following',
-  'amid', 'today', 'yesterday', 'tomorrow', 'this', 'these',
-  'those', 'when', 'where', 'what', 'which', 'breaking',
-  // News-headline glue
-  'says', 'said', 'told', 'reports', 'analysis', 'opinion',
-  'editorial', 'update', 'updates',
-  // Calendar (May omitted — see scope rule above)
-  'monday', 'tuesday', 'wednesday', 'thursday', 'friday',
-  'saturday', 'sunday', 'january', 'february', 'march', 'april',
-  'june', 'july', 'august', 'september', 'october', 'november',
-  'december',
-]);
-
-/**
- * Anchor extraction from a story headline: capitalised + length ≥4 +
- * NOT in GROUNDING_ANCHOR_STOPWORDS. The capitalisation filter makes
- * this a "proper noun" heuristic; the stopword filter strips
- * honorifics, role labels, bigram-leading titles, and sentence-start
- * filler that would otherwise be shared anchors between any
- * "President X..." headline and any "President Y..." hallucinated
- * lead. File-level so the closure isn't re-instantiated per
- * checkLeadGrounding call (PR #3667 review round 4 P2).
- *
- * @param {string} s
- * @returns {string[]} lowercased anchor tokens
- */
-function extractAnchorTokens(s) {
-  if (typeof s !== 'string' || s.length === 0) return [];
-  const out = [];
-  for (const w of s.split(GROUNDING_TOKEN_DELIMS)) {
-    if (w.length < 4 || !/^[A-Z]/.test(w)) continue;
-    const lower = w.toLowerCase();
-    if (!GROUNDING_ANCHOR_STOPWORDS.has(lower)) out.push(lower);
-  }
-  return out;
-}
-
-/**
- * Tokenise synthesis prose into a Set of lowercased words for
- * membership lookup. NO capitalisation filter — the synthesis can
- * mention the entity in any case (sentence-medial, possessive form,
- * etc.) and we still want it to count. File-level for the same
- * reason as extractAnchorTokens (PR #3667 review round 4 P2).
- *
- * @param {string} text
- * @returns {Set<string>}
- */
-function groundingTokenSet(text) {
-  const set = new Set();
-  if (typeof text !== 'string' || text.length === 0) return set;
-  for (const w of text.toLowerCase().split(GROUNDING_TOKEN_DELIMS)) {
-    if (w.length >= 4) set.add(w);
-  }
-  return set;
-}
-
-/**
- * Cheap content-grounding check: the canonical lead MUST reference
- * proper-noun tokens that actually appear in the input story
- * headlines. Without this, the LLM is free to confabulate even with
- * shape-valid output — e.g. the 2026-05-12 incident where a Trump-
- * era geopolitics pool (Iran/Israel/Sudan/Cuba/Ukraine) shipped a
- * "President Biden announced a crypto executive order" lead. Shape
- * was valid; content was a complete fabrication the model produced
- * from training-data priors instead of grounding.
- *
- * Two independent grounding requirements (BOTH must pass):
- *
- *   1. **Lead anchor**: the lead alone must hit ≥1 anchor token.
- *      Without this, a hallucinated lead can sneak through when the
- *      threads happen to mention real entities — the visible lead
- *      stays fabricated even though the combined check passes.
- *      (Code-review finding on PR #3667 #1.)
- *   2. **Combined coverage**: the lead + thread teasers together
- *      must hit ≥2 anchors (relaxed to 1 when the corpus itself has
- *      <4 anchor tokens, so single-named-actor briefs aren't
- *      false-positives).
- *
- * Matching is **token-set membership** — both sides are split on
- * the same delimiter regex and lowercased into Sets. Substring
- * matching (the v1 implementation) was rejected on PR #3667 review:
- * it accepts unrelated entities like `iran` inside `tirana`,
- * `oman` inside `romania`, `india` inside `indiana`. Token-set
- * matching avoids that class of false positive cleanly.
- * (Code-review finding on PR #3667 #2.)
- *
- * Length cap of 4 deliberately filters out 2-letter ISO country
- * codes (`IR`, `PS`, `US`) and short-form orgs (`UN`, `EU`, `RSF`)
- * which are too generic to be discriminating anchors. The check is
- * about whether the lead names a SPECIFIC entity — not whether it
- * uses any capitalised token at all.
- *
- * Returns true (grounded, or check-skipped because corpus lacks
- * signal / no stories supplied) → accept. Returns false → reject.
- *
- * @param {{ lead?: string; threads?: Array<{tag?:string;teaser?:string}> }} synthesis
- * @param {Array<{ headline?: string }>} stories
- * @returns {boolean}
- */
-export function checkLeadGrounding(synthesis, stories) {
-  if (!Array.isArray(stories) || stories.length === 0) return true;
-
-  const storyTokens = new Set();
-  for (const s of stories.slice(0, MAX_STORIES_PER_USER)) {
-    for (const tok of extractAnchorTokens(s?.headline ?? '')) {
-      storyTokens.add(tok);
-    }
-  }
-  // Corpus has no proper-noun anchors — can't validate, skip.
-  // Genuine input (2026-era stories) reliably has >0 such tokens;
-  // the empty branch is for synthetic / single-headline tests.
-  //
-  // Lowercase-headline blind spot (PR #3667 review round 5 #2):
-  // if a feed ever produces all-lowercase or all-≤3-char headlines,
-  // every story contributes zero anchors and the gate silently
-  // skips. Emit a warn so ops can detect the regression — but only
-  // when stories.length is meaningful (≥3) so the synthetic
-  // single-headline test corpora don't spam logs.
-  if (storyTokens.size === 0) {
-    if (stories.length >= 3) {
-      console.warn(
-        `[brief-llm] grounding gate skipped: storyTokens empty for stories.length=${stories.length} — likely all-lowercase or <4-char headlines from a feed regression`,
-      );
-    }
-    return true;
-  }
-
-  const leadTokens = groundingTokenSet(typeof synthesis?.lead === 'string' ? synthesis.lead : '');
-
-  // Requirement 1: the lead alone must hit ≥1 anchor. A hallucinated
-  // lead with grounded teasers would otherwise pass — the user still
-  // sees the fabricated text at the top of the email.
-  let leadHasAnchor = false;
-  for (const tok of leadTokens) {
-    if (storyTokens.has(tok)) { leadHasAnchor = true; break; }
-  }
-  if (!leadHasAnchor) return false;
-
-  // Requirement 2: combined lead + teasers hit ≥threshold anchors.
-  // Threshold relaxes to 1 when the corpus is sparse so single-
-  // story briefs don't false-positive.
-  const combinedTokens = new Set(leadTokens);
-  for (const t of (Array.isArray(synthesis?.threads) ? synthesis.threads : [])) {
-    for (const w of groundingTokenSet(typeof t?.teaser === 'string' ? t.teaser : '')) {
-      combinedTokens.add(w);
-    }
-  }
-  const threshold = storyTokens.size >= 4 ? 2 : 1;
-  let combinedHits = 0;
-  for (const tok of storyTokens) {
-    if (combinedTokens.has(tok)) {
-      combinedHits++;
-      if (combinedHits >= threshold) return true;
-    }
-  }
-  return false;
-}
-
-/**
- * Lead ↔ single-story coherence check (F4). Returns true iff `lead`
- * shares ≥1 proper-noun anchor with `headline`. Reuses the same
- * anchor machinery as `checkLeadGrounding` (capitalised, length ≥4,
- * stopword-filtered headline anchors; token-set membership against
- * the lead) but with a FIXED threshold of 1 — coherence asks only
- * "is the lead about the same story?", not "how well-grounded is it?".
- *
- * `checkLeadGrounding` itself is the wrong fit here: scoped to one
- * story, a single headline can carry ≥4 anchor tokens, which trips
- * its `size >= 4 ? 2 : 1` threshold up to 2 — too strict for
- * coherence, where a lead legitimately about card #1 may name only
- * one of its entities.
- *
- * Used by the cron's lead/card-#1 coherence telemetry
- * (`composeAndStoreBriefForUser`) — see plan
- * docs/plans/2026-05-14-001-…-plan.md (F4, Phase 4).
- *
- * @param {string} lead — the canonical synthesis lead
- * @param {string} headline — the rendered first card's headline
- * @returns {boolean} true = coherent (or check-skipped); false = the
- *   lead names none of the headline's proper-noun anchors
- */
-export function leadGroundsAgainstStory(lead, headline) {
-  const anchors = new Set(extractAnchorTokens(typeof headline === 'string' ? headline : ''));
-  // No proper-noun anchors in the headline → cannot judge coherence,
-  // skip (same "degenerate corpus → accept" stance as checkLeadGrounding).
-  if (anchors.size === 0) return true;
-  const leadTokens = groundingTokenSet(typeof lead === 'string' ? lead : '');
-  for (const tok of anchors) {
-    if (leadTokens.has(tok)) return true;
-  }
-  return false;
-}
 
 /**
  * Strict shape check for a parsed digest-prose object. Used by BOTH
@@ -825,7 +650,7 @@ export function validateDigestProseShape(obj, stories) {
   // see — checkLeadGrounding inspects `lead` and `threads[].teaser`,
   // both already trimmed and capped above.
   if (Array.isArray(stories) && stories.length > 0
-      && !checkLeadGrounding({ lead, threads }, stories)) {
+      && !checkLeadGrounding({ lead, threads }, stories, MAX_STORIES_PER_USER)) {
     return null;
   }
 
@@ -993,6 +818,7 @@ export async function generateDigestProse(userId, stories, sensitivity, deps, ct
       temperature: 0.4,
       timeoutMs: 15_000,
       skipProviders: BRIEF_LLM_SKIP_PROVIDERS,
+      stage: 'brief-digest-cron',
     });
   } catch (err) {
     // LLM-side failure (timeout, provider down, network). Distinct

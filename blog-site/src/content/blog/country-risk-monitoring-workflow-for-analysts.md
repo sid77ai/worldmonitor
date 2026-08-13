@@ -6,7 +6,7 @@ keywords: "country risk monitoring, geopolitical risk assessment workflow, polit
 audience: "Risk analysts, corporate security teams, procurement and supply chain managers, investors, NGO security officers"
 heroImage: "/blog/images/blog/country-risk-monitoring-workflow-for-analysts.jpg"
 pubDate: "2026-06-06"
-modifiedDate: "2026-06-13"
+modifiedDate: "2026-07-22"
 ---
 
 Most organizations monitor country risk the same way: an annual PDF from a consultancy, a quarterly review meeting, and then a frantic scramble when something actually happens. The PDF was accurate the day it was written. Risk is not.
@@ -19,7 +19,7 @@ Country risk has two time horizons, and conflating them is the most common analy
 
 **The fast clock: Country Instability Index (CII).** A 0–100 score, recomputed continuously, that blends a country's structural baseline (40%) with live event pressure (60%): unrest, conflict, security activity, and information signals. A score of 35 is normal background noise; 70 means active crisis. The five bands (Low, Normal, Elevated, High, Critical) and a signed 24-hour delta tell you both where a country sits and which direction it is moving. The [full methodology is public](/blog/posts/country-instability-index-methodology-explained/), which matters: a score you cannot decompose is a score you cannot defend in front of a board.
 
-**The slow clock: Country Resilience Index.** Computed for 196 countries across 20 dimensions and refreshed every six hours, this measures structural capacity: energy, infrastructure, health systems, governance, economic buffers. It answers a different question: when a shock hits, does this country absorb it or shatter?
+**The slow clock: Country Resilience Index.** Computed for 196 countries across 72 indicators, 21 active dimensions, and 6 domains, and refreshed every six hours, this measures structural capacity: energy, infrastructure, health systems, governance, economic buffers. It answers a different question: when a shock hits, does this country absorb it or shatter?
 
 Read the two together and you get four meaningful quadrants:
 
@@ -75,6 +75,10 @@ Say your exposure is Taiwan (semiconductors), Mexico (assembly), Poland (logisti
 
 Total setup time: about half an hour. Annual cost: less than one hour of the consultancy that wrote the PDF.
 
+## Analyst Reference Sources
+
+Use the workflow to prioritize deeper checks in authoritative datasets, including [World Bank Data](https://data.worldbank.org/) and the [US Treasury sanctions programs and country information](https://ofac.treasury.gov/sanctions-programs-and-country-information). Preserve the source timestamp and distinguish observed facts from analyst inference.
+
 ## Frequently Asked Questions
 
 **What is the difference between country risk and country instability?**
@@ -91,4 +95,4 @@ Yes. Every score shown in the dashboard is available through the [REST API](/blo
 
 ---
 
-**Open [worldmonitor.app](https://worldmonitor.app), press Cmd+K, and type the name of the country that worries you most. The baseline takes thirty seconds; the workflow takes a habit.**
+**Open [worldmonitor.app](https://www.worldmonitor.app), press Cmd+K, and type the name of the country that worries you most. The baseline takes thirty seconds; the workflow takes a habit.**

@@ -3,6 +3,8 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { isDebugBearRumScriptFrame } from '../src/bootstrap/debugbear-rum.ts';
+import { isIosLikeUserAgent } from '../src/bootstrap/platform-ua.ts';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 
@@ -39,7 +41,25 @@ assert.ok(tpMatch, 'THIRD_PARTY_FETCH_HOST_ALLOWLIST must be defined in src/boot
 
 // Build a callable version. Input: a Sentry-shaped event object. Returns event or null.
 // eslint-disable-next-line no-new-func
-const beforeSend = new Function('event', `${tpMatch[0]}\n${fnBody}`);
+const rawBeforeSend = new Function(
+  'event', 'isDebugBearRumScriptFrame', 'isIosLikeUserAgent', 'navigator',
+  `${tpMatch[0]}\n${fnBody}`,
+);
+
+// User-Agent strings, because beforeSend's platform gates read `navigator.userAgent`
+// — NOT `event.contexts.os`, which the browser SDK never populates (see
+// src/bootstrap/platform-ua.ts). `navigator` is passed as a Function parameter so it
+// shadows Node's global and each test can state the platform explicitly.
+const MAC_DESKTOP_UA = 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/151.0.0.0 Safari/537.36';
+const IOS_GOOGLE_APP_UA = 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) GSA/432.9.954074404 Mobile/15E148 Safari/604.1';
+const DESKTOP_NAVIGATOR = { userAgent: MAC_DESKTOP_UA, maxTouchPoints: 0 };
+const IOS_NAVIGATOR = { userAgent: IOS_GOOGLE_APP_UA, maxTouchPoints: 5 };
+/** iPadOS 13+ desktop mode: Macintosh UA, but touch-capable. */
+const IPADOS_NAVIGATOR = { userAgent: MAC_DESKTOP_UA, maxTouchPoints: 5 };
+
+function beforeSend(event, navigatorStub = DESKTOP_NAVIGATOR) {
+  return rawBeforeSend(event, isDebugBearRumScriptFrame, isIosLikeUserAgent, navigatorStub);
+}
 
 // Extract the `ignoreErrors` array literal so tests can assert which messages
 // Sentry's built-in (pre-beforeSend) filter drops. The array body contains
@@ -83,6 +103,24 @@ function firstPartyFrame(filename = '/assets/panels-DzUv7BBV.js', fn = 'loadTab'
 function extensionFrame(filename = 'blob:https://example.com/ext-1234', fn = 'inject') {
   return { filename, lineno: 1, function: fn };
 }
+
+// ─── ignoreErrors message matches ────────────────────────────────────────
+
+describe('ignoreErrors filters', () => {
+  it('suppresses Clerk SDK UI chunk load failure', () => {
+    assert.ok(
+      isIgnored('[clerk] failed to load https://clerk.worldmonitor.app/npm/@clerk/ui@1/dist/ui.browser.js'),
+      'Clerk SDK load-failure message must be ignored',
+    );
+  });
+
+  it('does NOT suppress a generic "failed to load" error from our code', () => {
+    assert.ok(
+      !isIgnored('Failed to load dashboard config'),
+      'Generic first-party load-failure messages must NOT be ignored',
+    );
+  });
+});
 
 // ─── P2: firstPartyFile regex covers all Vite chunk patterns ─────────────
 
@@ -358,6 +396,14 @@ describe('zero-frame async-rejection patterns (timeout / DOMException / OOM / DO
     // is engine-emitted only.
     ['Unexpected EOF', 'SyntaxError'],
     ['SyntaxError: Unexpected EOF', 'SyntaxError'],
+    // Ancient Android WebView (Chrome 98) parse failures from injected
+    // bridge/extension scripts — zero captured frames, bare keyword token.
+    // Our compiled bundle cannot emit runtime SyntaxErrors without a source-
+    // mapped .ts frame or an owned hashed-chunk URL (handled above).
+    ["Unexpected token 'else'", 'SyntaxError'],
+    ["Unexpected token 'for'", 'SyntaxError'],
+    ['SyntaxError: Unexpected token \'else\'', 'SyntaxError'],
+    ['SyntaxError: Unexpected token \'for\'', 'SyntaxError'],
     // Firefox's wording for a failed `fetch()` (WORLDMONITOR-RK) — the
     // engine-equivalent of Chrome's bare `Failed to fetch` above. Zero frames
     // via `onunhandledrejection` = background / service-worker / extension /
@@ -367,6 +413,15 @@ describe('zero-frame async-rejection patterns (timeout / DOMException / OOM / DO
     // value shapes are matched.
     ['NetworkError when attempting to fetch resource.', 'TypeError'],
     ['TypeError: NetworkError when attempting to fetch resource.', 'TypeError'],
+    // Injected page script inserting its own unparseable source
+    // (WORLDMONITOR-YW). Chrome prefixes the parse error with the DOM API that
+    // triggered it. Our own script-appending call sites (analytics, DebugBear,
+    // Clerk, news embeds) keep a source-mapped .ts frame, so the first-party
+    // case is asserted "lets through" by this same loop — the coverage the
+    // superseded ungated ignoreErrors entry could not provide.
+    ["Failed to execute 'appendChild' on 'Node': Unexpected identifier 'x'", 'SyntaxError'],
+    ["Failed to execute 'appendChild' on 'Node': Unexpected token '}'", 'SyntaxError'],
+    ["SyntaxError: Failed to execute 'appendChild' on 'Node': Unexpected end of input", 'SyntaxError'],
   ];
 
   for (const [msg, type] of zeroFrameErrors) {
@@ -385,6 +440,32 @@ describe('zero-frame async-rejection patterns (timeout / DOMException / OOM / DO
       assert.ok(beforeSend(event) !== null, `"${msg}" with first-party stack should NOT be suppressed`);
     });
   }
+
+  // The shape WORLDMONITOR-YW actually arrived in: an injected script's parse
+  // failure carries only `<anonymous>` frames, which nonInfraFrames strips —
+  // so neither the empty-stack nor the extension-URL case above reproduces it.
+  it("suppresses the injected-script appendChild parse failure with only <anonymous> frames", () => {
+    const event = makeEvent(
+      "Failed to execute 'appendChild' on 'Node': Unexpected identifier 'x'",
+      'SyntaxError',
+      [{ filename: '<anonymous>', lineno: 1 }, { filename: '<anonymous>', lineno: 1 }],
+    );
+    assert.equal(beforeSend(event), null);
+  });
+
+  it('lets through an appendChild parse failure attributed to a first-party script loader', () => {
+    // analytics.ts / debugbear-rum.ts / clerk.ts / LiveNewsPanel.ts all append a
+    // third-party <script>; if one of those inserts unparseable source the frame
+    // is ours and the event must still reach the dashboard. The superseded
+    // ignoreErrors entry had no frames to check and dropped this case.
+    const event = makeEvent(
+      "Failed to execute 'appendChild' on 'Node': Unexpected identifier 'x'",
+      'SyntaxError',
+      [{ filename: 'src/services/analytics.ts', lineno: 494, function: 'loadUmamiScript' },
+        { filename: '<anonymous>', lineno: 1 }],
+    );
+    assert.ok(beforeSend(event) !== null);
+  });
 });
 
 // ─── All ambiguous errors require confirmed third-party stack ────────────
@@ -552,6 +633,44 @@ describe('existing beforeSend filters', () => {
     assert.equal(beforeSend(event), null, 'Extension-wrapped window.fetch network blip should be suppressed');
   });
 
+  it('suppresses bare "Failed to fetch" when extension frame function chains to window.fetch', () => {
+    // Real 2026-07-16 stack: extension `frame_ant/frame_ant.js` wraps fetch and the
+    // leaked rejection frame function is `r.class.c.value.window.fetch`. The original
+    // SG regex only matched `window.fetch` or `Object.apply`; broaden it to any chain
+    // ending in `.window.fetch` while still rejecting `prefetch`/`fetchContent`.
+    const event = makeEvent('Failed to fetch', 'TypeError', [
+      { filename: '/assets/main-B1YHLdCi.js', lineno: 401, function: 'h' },
+      { filename: 'chrome-extension://hoklmmgfnpapgjgcpechhaamimifchmp/frame_ant/frame_ant.js', lineno: 2, function: 'r.class.c.value.window.fetch' },
+    ]);
+    assert.equal(beforeSend(event), null, 'Extension chain-ending-in-window.fetch fetch failure should be suppressed');
+  });
+
+  it('suppresses bare "Failed to fetch" when the extension fetch frame carries an alias annotation (WORLDMONITOR-Y8)', () => {
+    // Real WORLDMONITOR-Y8 stack (Adjust SDK injectScriptAdjust.js, the same
+    // extension already named in the SG gate): Sentry renders the frame whose
+    // function was reached through an alias as `<name> [<annotation>]`, so the
+    // wrapper surfaces as `window.fetch [<annotation>]`. The SG function match
+    // is anchored, so the trailing annotation made it miss and the identical
+    // wrapper class re-surfaced as a new issue.
+    const event = makeEvent('Failed to fetch', 'TypeError', [
+      { filename: '/assets/panel-storage-RVfx_Amx.js', lineno: 2, function: 'Ln' },
+      { filename: 'chrome-extension://bkkbcggnhapdmkeljlodobbkopceiche/injectScriptAdjust.js', lineno: 1, function: 'window.fetch [as originalFetch]' },
+      { filename: '/assets/widget-store-B60Ai24W.js', lineno: 2, function: 'window.fetch' },
+    ]);
+    assert.equal(beforeSend(event), null, 'alias-annotated extension window.fetch frame should be suppressed');
+  });
+
+  it('does NOT suppress when only the ALIAS half of an extension frame looks like fetch', () => {
+    // Precision guard for the annotation strip above: the meaningful name is the
+    // one BEFORE the bracket. An extension frame whose own function is unrelated
+    // must not qualify just because it was stored under a fetch-ish property.
+    const event = makeEvent('Failed to fetch', 'TypeError', [
+      { filename: '/assets/panels-wF5GXf0N.js', lineno: 100, function: 'MyApiCall' },
+      { filename: 'chrome-extension://abcdefghijklmnopabcdefghijklmnop/inject.js', lineno: 1, function: 'trackEvent [as fetch]' },
+    ]);
+    assert.ok(beforeSend(event) !== null, 'alias-only fetch resemblance must not trigger SG suppression');
+  });
+
   it('does NOT suppress bare "Failed to fetch" with a first-party frame and a NON-fetch extension frame', () => {
     // Precision guard for WORLDMONITOR-SG: an extension frame whose function is
     // not a fetch wrapper is NOT evidence the extension owns the orphan fetch
@@ -628,6 +747,39 @@ describe('existing beforeSend filters', () => {
       { filename: 'chrome-extension://hoklmmgfnpapgjgcpechhaamimifchmp/frame_ant/frame_ant.js', lineno: 2, function: 'window.fetch' },
     ]);
     assert.ok(beforeSend(event) !== null, 'First-party + extension Failed-to-fetch must reach Sentry');
+  });
+
+  it('suppresses Firefox "NetworkError ... (data.debugbear.com)" — embedded RUM beacon, zero frames (WORLDMONITOR-RP)', () => {
+    // Firefox's host-suffixed phrasing for a failed fetch. The DebugBear RUM
+    // script (src/bootstrap/debugbear-rum.ts) POSTs field metrics to
+    // data.debugbear.com; a dropped beacon surfaces via onunhandledrejection
+    // with no captured frames. Routed through the same host allowlist as the
+    // Chrome `Failed to fetch (<host>)` shape, so an allowlisted host is
+    // suppressed regardless of stack.
+    const event = makeEvent('NetworkError when attempting to fetch resource. (data.debugbear.com)', 'TypeError', []);
+    assert.equal(beforeSend(event), null, 'DebugBear RUM beacon network failure should be suppressed');
+  });
+
+  it('suppresses Firefox "NetworkError ... (data.debugbear.com)" even with the DebugBear RUM script frame', () => {
+    // The DebugBear collector monkeypatches window.fetch, so the leaked
+    // rejection can carry its own CDN script frame. That chunk is not
+    // first-party (not under /assets/, not .ts), so the host allowlist — not
+    // hasFirstParty — must decide.
+    const event = makeEvent('NetworkError when attempting to fetch resource. (data.debugbear.com)', 'TypeError', [
+      { filename: '/lpMwA9KpC6pf.js', lineno: 1, function: 'window.fetch' },
+    ]);
+    assert.equal(beforeSend(event), null, 'DebugBear-framed beacon failure should be suppressed');
+  });
+
+  it('does NOT suppress Firefox "NetworkError ... (<host>)" for a NON-allowlisted first-party host', () => {
+    // Safety mirror of the Chrome `Failed to fetch (api.worldmonitor.app)`
+    // guard: the Firefox host-suffixed shape must still surface for our own
+    // API so a real outage isn't silenced just because Firefox phrases the
+    // network error differently.
+    const event = makeEvent('NetworkError when attempting to fetch resource. (api.worldmonitor.app)', 'TypeError', [
+      { filename: '/assets/panels-wF5GXf0N.js', lineno: 100, function: 'MyApiCall' },
+    ]);
+    assert.ok(beforeSend(event) !== null, 'Non-allowlisted host Firefox NetworkError must reach Sentry');
   });
 
   it('suppresses iOS Safari WKWebView "Cannot inject key into script value" regardless of first-party frame', () => {
@@ -822,6 +974,39 @@ describe('existing beforeSend filters', () => {
     assert.ok(beforeSend(event) !== null, 'first-party onmessage regression must surface');
   });
 
+  // WORLDMONITOR-RA: SnapTube (Android video-downloader in-app WebView) JS bridge
+  // parses its own `undefined` payload. `/SnapTube/` already sits in ignoreErrors,
+  // but that layer matches the MESSAGE only — here the attribution lives purely in a
+  // frame function, so it needs the stack-aware layer.
+  it('suppresses SyntaxError "is not valid JSON" from the SnapTube WebView bridge', () => {
+    const event = makeEvent('"undefined" is not valid JSON', 'SyntaxError', [
+      { filename: '/assets/sentry-DMxp_zBn.js', lineno: 488, function: 'r' },
+      { filename: '<anonymous>', lineno: 1, function: 'SnapTube.value' },
+      { filename: '<anonymous>', lineno: 1, function: 'Object.jsReceiveMessages' },
+      { filename: '<anonymous>', lineno: 1, function: 'JSON.parse' },
+    ]);
+    assert.equal(beforeSend(event), null);
+  });
+
+  it('does NOT suppress SnapTube-shaped JSON errors when a first-party frame is present', () => {
+    const event = makeEvent('"undefined" is not valid JSON', 'SyntaxError', [
+      firstPartyFrame('src/services/panel-storage.ts', 'readCached'),
+      { filename: '<anonymous>', lineno: 1, function: 'SnapTube.value' },
+    ]);
+    assert.ok(beforeSend(event) !== null, 'first-party JSON.parse regression must surface');
+  });
+
+  it('does NOT suppress "is not valid JSON" from an unnamed anonymous bridge', () => {
+    const event = makeEvent('"undefined" is not valid JSON', 'SyntaxError', [
+      { filename: '<anonymous>', lineno: 1, function: 'e.value' },
+      { filename: '<anonymous>', lineno: 1, function: 'JSON.parse' },
+    ]);
+    assert.ok(
+      beforeSend(event) !== null,
+      'suppression must key off the named SnapTube bridge, not bare !hasFirstParty',
+    );
+  });
+
   // WORLDMONITOR-NR: deck.gl/maplibre internal null-access on Layer.isHidden
   // during render (Safari 26.4 beta, empty stacks preceded by DeckGLMap map-error
   // breadcrumbs). `\w{1,3}\.isHidden` is gated on !hasFirstParty so a genuine
@@ -996,5 +1181,438 @@ describe('ignoreErrors — mainWorldSdk extension global (WORLDMONITOR-TG)', () 
     // swallowed by this pattern.
     assert.ok(!isIgnored('mainWorldSdkLoader is not defined'),
       'pattern must not swallow a longer identifier with the same prefix');
+  });
+});
+
+// ─── WORLDMONITOR-VR/VV/VW/VX/VY/VS/VT/VZ: injected browser-automation harness ─
+//
+// An external browser-automation agent (Floot) drove the dashboard on 2026-07-09.
+// Its injected selector-resolution helpers (helperGetStyle et al., <anonymous>
+// script) throw generic `Error`s our bundle never emits: `Element not found:
+// <sel>`, `No element found: <sel>`, `$pressKey(...) was called with no
+// selector`, and references to its own `data-floot-id` attribute. Generic Error
+// type (so the anonymous-script TypeError gate misses them) + <anonymous>-only
+// frames (→ !hasFirstParty). Gated on !hasFirstParty; the `... found:` matches
+// require the trailing colon so the colon-less ambiguous `Element not found`
+// (which needs a confirmed third-party stack) is untouched.
+describe('injected browser-automation harness errors (Floot)', () => {
+  const automationMsgs = [
+    'Element not found: [data-floot-id="307"]',
+    'Element not found: header',
+    'Element not found: null',
+    'Element not found: .bg-orange-500\\/20',
+    'No element found: button, hasText="×", within="[data-floot-id=\\"12\\"]"',
+    'No element found: #intel-feed',
+    '$pressKey("Escape") was called with no selector but no element is focused',
+    'Floot helper failed near [data-floot-id="307"]',
+  ];
+
+  for (const msg of automationMsgs) {
+    it(`suppresses "${msg.slice(0, 40)}..." from an <anonymous> injected script`, () => {
+      // Real shape: generic Error, helperGetStyle in an <anonymous> eval frame.
+      const event = makeEvent(msg, 'Error', [
+        { filename: '<anonymous>', lineno: 91, function: null },
+        { filename: '<anonymous>', lineno: 5, function: 'helperGetStyle' },
+      ]);
+      assert.equal(beforeSend(event), null, `Floot automation error should be suppressed: ${msg}`);
+    });
+
+    it(`suppresses "${msg.slice(0, 40)}..." with an empty stack too`, () => {
+      assert.equal(beforeSend(makeEvent(msg, 'Error', [])), null);
+    });
+  }
+
+  it('does NOT suppress the colon-less ambiguous "Element not found" with empty stack', () => {
+    // Preserves the existing ambiguous-error contract: a bare "Element not found"
+    // (no selector) could be our own code and must surface with an unknown origin.
+    assert.ok(beforeSend(makeEvent('Element not found', 'Error', [])) !== null,
+      'bare colon-less "Element not found" must still surface');
+  });
+
+  it('does NOT suppress a first-party error that happens to say "Element not found: X"', () => {
+    // Defense-in-depth: a genuine first-party frame means our code threw it —
+    // must surface even with the automation-shaped message.
+    const event = makeEvent('Element not found: #someLegitSelector', 'Error', [
+      firstPartyFrame('src/components/SomePanel.ts', 'requireEl'),
+    ]);
+    assert.ok(beforeSend(event) !== null, 'first-party "Element not found: X" must reach Sentry');
+  });
+});
+
+// ─── WORLDMONITOR-VC: bare "Failed to fetch" through DebugBear's fetch wrapper ─
+//
+// DebugBear's RUM collector (cdn.debugbear.com/<id>.js → frame `/lpMwA9KpC6pf.js`)
+// monkeypatches window.fetch to time it. A transient network blip on any app
+// fetch rejects and its wrapper re-surfaces the rejection as an unhandled
+// rejection, injecting its own frames. The only "first-party" frames it carries
+// are `window.fetch` trampolines on Vite chunk names (panel-storage/widget-store
+// — neither module actually fetches). Without DebugBear the identical failure is
+// zero-frame and already suppressed. Suppress only when a DebugBear frame is
+// present AND every non-infra frame is that collector or a bare window.fetch
+// trampoline, so a genuine uncaught first-party fetch rejection still surfaces.
+describe('bare "Failed to fetch" via DebugBear RUM fetch wrapper (WORLDMONITOR-VC)', () => {
+  // Verbatim production stack from WORLDMONITOR-VC.
+  const vcStack = [
+    { filename: '/lpMwA9KpC6pf.js', lineno: 1, function: null },
+    { filename: '/lpMwA9KpC6pf.js', lineno: 8, function: null },
+    { filename: '/lpMwA9KpC6pf.js', lineno: 1, function: null },
+    { filename: '/lpMwA9KpC6pf.js', lineno: 1, function: 'e' },
+    { filename: '/assets/widget-store-BQi6MP9w.js', lineno: 38, function: 'window.fetch' },
+    { filename: '/assets/panel-storage-DSqo8-tt.js', lineno: 2, function: 'window.fetch' },
+  ];
+
+  it('suppresses the exact VC stack (DebugBear wrapper + window.fetch trampolines)', () => {
+    assert.equal(beforeSend(makeEvent('Failed to fetch', 'TypeError', vcStack)), null,
+      'DebugBear-wrapped transient fetch failure should be suppressed');
+  });
+
+  it('suppresses the type-prefixed value variant', () => {
+    assert.equal(beforeSend(makeEvent('TypeError: Failed to fetch', 'TypeError', vcStack)), null);
+  });
+
+  it('derives collector-frame identity from the DebugBear loader module', () => {
+    assert.match(mainSrc, /import \{ isDebugBearRumScriptFrame \} from '\.\/debugbear-rum';/,
+      'beforeSend must use the collector identity exported by the loader module');
+    const debugBearGate = mainSrc.slice(mainSrc.indexOf('// Bare `Failed to fetch` surfacing through the DebugBear'));
+    assert.match(debugBearGate, /isDebugBearRumScriptFrame\(f\.filename \?\? ''\)/,
+      'the DebugBear gate must call the shared collector-frame predicate');
+  });
+
+  it('suppresses a generic DebugBear collector with a bare fetch trampoline', () => {
+    const event = makeEvent('Failed to fetch', 'TypeError', [
+      { filename: 'https://cdn.debugbear.com/rotated-collector.js', lineno: 1, function: 'e' },
+      { filename: '/assets/widget-store-BQi6MP9w.js', lineno: 38, function: 'fetch' },
+    ]);
+    assert.equal(beforeSend(event), null, 'generic DebugBear collector and bare fetch trampoline should be suppressed');
+  });
+
+  it('does NOT suppress a DebugBear stack with a non-trampoline fetchContent frame', () => {
+    const event = makeEvent('Failed to fetch', 'TypeError', [
+      { filename: '/lpMwA9KpC6pf.js', lineno: 1, function: 'e' },
+      { filename: '/assets/widget-store-BQi6MP9w.js', lineno: 38, function: 'fetchContent' },
+    ]);
+    assert.ok(beforeSend(event) !== null, 'a named first-party caller must still reach Sentry');
+  });
+
+  it('does NOT suppress a DebugBear stack with the runtime fetch wrapper', () => {
+    const event = makeEvent('Failed to fetch', 'TypeError', [
+      { filename: '/lpMwA9KpC6pf.js', lineno: 1, function: 'e' },
+      { filename: '/assets/runtime-BQi6MP9w.js', lineno: 38, function: 'window.fetch' },
+    ]);
+    assert.ok(beforeSend(event) !== null, 'runtime fetch wrapper failures must still reach Sentry');
+  });
+
+  it('does NOT suppress when a genuine first-party fetch caller frame is present', () => {
+    // A real uncaught first-party fetch rejection carries a real function name
+    // (not a bare window.fetch trampoline) — must surface even with DebugBear on
+    // the stack.
+    const event = makeEvent('Failed to fetch', 'TypeError', [
+      { filename: '/lpMwA9KpC6pf.js', lineno: 1, function: 'e' },
+      { filename: '/assets/panels-DzUv7BBV.js', lineno: 100, function: 'loadCountryGeometry' },
+    ]);
+    assert.ok(beforeSend(event) !== null, 'genuine first-party fetch rejection must reach Sentry');
+  });
+
+  it('does NOT suppress a plain first-party "Failed to fetch" with no DebugBear frame', () => {
+    // Regression guard for the existing contract: without DebugBear, a first-party
+    // window.fetch failure still surfaces (it is not this gate's business).
+    const event = makeEvent('Failed to fetch', 'TypeError', [
+      { filename: '/assets/panels-wF5GXf0N.js', lineno: 100, function: 'MyApiCall' },
+    ]);
+    assert.ok(beforeSend(event) !== null, 'non-DebugBear first-party fetch failure must surface');
+  });
+
+  it('does NOT suppress an observed trampoline without a DebugBear collector', () => {
+    const event = makeEvent('Failed to fetch', 'TypeError', [
+      { filename: '/assets/widget-store-BQi6MP9w.js', lineno: 38, function: 'fetch' },
+    ]);
+    assert.ok(beforeSend(event) !== null,
+      'the allowed trampoline alone must not suppress a first-party fetch failure');
+  });
+
+  it('does NOT suppress a non-"Failed to fetch" error that merely has a DebugBear frame', () => {
+    const event = makeEvent('Something else entirely', 'TypeError', vcStack);
+    assert.ok(beforeSend(event) !== null, 'gate is scoped to the bare Failed-to-fetch message');
+  });
+
+  // WORLDMONITOR-VQ (20ev/12u, 2026-07-09+): the SAME DebugBear-wrapper class as
+  // VC, slipping the gate because a later Vite build emits the trampoline frame
+  // with a minified receiver prefix — `Rt.window.fetch` instead of the bare
+  // `window.fetch` VC carried. The anchored `^(?:window\.)?fetch$` function match
+  // rejects the prefix, `nonInfraFrames.every` fails, and the event surfaces.
+  // The prefix is bounded to a minified identifier (≤3 chars) so a real named
+  // receiver (`apiClient.fetch`) still surfaces as a genuine caller.
+  const vqStack = [
+    { filename: '/lpMwA9KpC6pf.js', lineno: 1, function: null },
+    { filename: '/lpMwA9KpC6pf.js', lineno: 8, function: null },
+    { filename: '/lpMwA9KpC6pf.js', lineno: 1, function: null },
+    { filename: '/lpMwA9KpC6pf.js', lineno: 1, function: null },
+    { filename: '/lpMwA9KpC6pf.js', lineno: 1, function: 'e' },
+    { filename: '/assets/widget-store-DxbOqNLQ.js', lineno: 38, function: 'Rt.window.fetch' },
+    { filename: '/assets/panel-storage-GsJWN0Dg.js', lineno: 2, function: 'window.fetch' },
+  ];
+
+  it('suppresses the exact VQ stack (minified-prefixed `Rt.window.fetch` trampoline)', () => {
+    assert.equal(beforeSend(makeEvent('Failed to fetch', 'TypeError', vqStack)), null,
+      'minified-prefixed trampoline is the same DebugBear wrapper class as VC');
+  });
+
+  it('suppresses a minified-prefixed bare `fetch` trampoline', () => {
+    const event = makeEvent('Failed to fetch', 'TypeError', [
+      { filename: '/lpMwA9KpC6pf.js', lineno: 1, function: 'e' },
+      { filename: '/assets/panel-storage-GsJWN0Dg.js', lineno: 2, function: 'Xt.fetch' },
+    ]);
+    assert.equal(beforeSend(event), null, 'minified receiver on a bare fetch trampoline is still a trampoline');
+  });
+
+  it('does NOT suppress a NAMED receiver on a fetch trampoline frame', () => {
+    // Safety bound: the minified-prefix tolerance must not swallow a real
+    // first-party caller that happens to invoke `.fetch` off a named object.
+    const event = makeEvent('Failed to fetch', 'TypeError', [
+      { filename: '/lpMwA9KpC6pf.js', lineno: 1, function: 'e' },
+      { filename: '/assets/widget-store-DxbOqNLQ.js', lineno: 38, function: 'apiClient.fetch' },
+    ]);
+    assert.ok(beforeSend(event) !== null, 'a named receiver is a real caller, not a minified trampoline');
+  });
+
+  it('does NOT suppress a minified-prefixed trampoline in a NON-allowlisted chunk', () => {
+    // The chunk allowlist stays load-bearing: runtime.ts is our real fetch
+    // wrapper, so its failures must surface regardless of frame naming.
+    const event = makeEvent('Failed to fetch', 'TypeError', [
+      { filename: '/lpMwA9KpC6pf.js', lineno: 1, function: 'e' },
+      { filename: '/assets/runtime-BQi6MP9w.js', lineno: 38, function: 'Rt.window.fetch' },
+    ]);
+    assert.ok(beforeSend(event) !== null, 'runtime fetch wrapper failures must still reach Sentry');
+  });
+});
+
+// ─── WORLDMONITOR-WH/WJ: `Failed to fetch (abacus.worldmonitor.app)` ──────────
+//
+// abacus.worldmonitor.app is our SELF-HOSTED Umami analytics collector
+// (src/services/analytics.ts → `https://abacus.worldmonitor.app/script.js`, which
+// POSTs events to `/api/send`). A dropped analytics beacon is invisible to the
+// user and unactionable — the same disposition as the `data.debugbear.com` RUM
+// collector above. It reaches Sentry because the leaked rejection carries our
+// Vite `window.fetch` trampolines (widget-store / panel-storage), which make
+// hasFirstParty true and so defeat the extension-only gate.
+describe('`Failed to fetch (abacus.worldmonitor.app)` — Umami beacon (WORLDMONITOR-WH/WJ)', () => {
+  // Verbatim production stack from WORLDMONITOR-WH.
+  const whStack = [
+    { filename: '/script.js', lineno: 1, function: 'C' },
+    { filename: '/assets/sentry-DMxp_zBn.js', lineno: 1, function: null },
+    { filename: 'chrome-extension://hoklmmgfnpapgjgcpechhaamimifchmp/frame_ant/frame_ant.js', lineno: 2, function: 'window.fetch' },
+    { filename: 'chrome-extension://hoklmmgfnpapgjgcpechhaamimifchmp/frame_ant/frame_ant.js', lineno: 2, function: 'o' },
+    { filename: '/assets/widget-store-dMTCHpAl.js', lineno: 38, function: 'window.fetch' },
+    { filename: '/assets/panel-storage-BWxNKlQM.js', lineno: 2, function: 'window.fetch' },
+  ];
+
+  it('suppresses the exact WH stack (Umami beacon through an extension fetch wrapper)', () => {
+    assert.equal(beforeSend(makeEvent('Failed to fetch (abacus.worldmonitor.app)', 'TypeError', whStack)), null,
+      'a dropped Umami analytics beacon is unactionable');
+  });
+
+  it('suppresses the Firefox host-suffixed phrasing for the same host', () => {
+    const event = makeEvent('NetworkError when attempting to fetch resource. (abacus.worldmonitor.app)', 'TypeError', []);
+    assert.equal(beforeSend(event), null, 'host allowlist decides regardless of engine phrasing');
+  });
+
+  it('still surfaces `Failed to fetch (api.worldmonitor.app)` with the same stack shape', () => {
+    // The allowlist is host-scoped, so adding the beacon host must not widen the
+    // gate for our data-serving API — a real outage still has to reach Sentry.
+    const event = makeEvent('Failed to fetch (api.worldmonitor.app)', 'TypeError', whStack);
+    assert.ok(beforeSend(event) !== null, 'API-outage canary must never be masked by the beacon allowlist');
+  });
+});
+
+// ─── WORLDMONITOR-Y4: bare minified trampoline hop in a DebugBear stack ───────
+//
+// Third build-rename of the VC/VQ wrapper. Vite emitted one hop of the
+// `window.fetch` trampoline as a bare minified `t`, which no fetch-anchored
+// pattern matches, so the identical class re-surfaced as a new issue. The
+// tolerance is bounded to ≤2 chars inside the two fetch-free chunks; the VQ
+// safety tests above (named receiver, `fetchContent`, non-allowlisted chunk)
+// still hold and are what stop this from becoming a blanket chunk allowlist.
+describe('sentry beforeSend — Y4 bare minified trampoline hop', () => {
+  const y4Stack = [
+    { filename: '/lpMwA9KpC6pf.js', lineno: 8, function: null },
+    { filename: '/lpMwA9KpC6pf.js', lineno: 1, function: null },
+    { filename: '/lpMwA9KpC6pf.js', lineno: 8, function: null },
+    { filename: '/lpMwA9KpC6pf.js', lineno: 1, function: null },
+    { filename: '/lpMwA9KpC6pf.js', lineno: 1, function: 'e' },
+    { filename: '/assets/panel-storage-91sIzezL.js', lineno: 2, function: 't' },
+    { filename: '/assets/widget-store-MD1xhCc9.js', lineno: 2, function: 'window.fetch' },
+    { filename: '/assets/panel-storage-91sIzezL.js', lineno: 2, function: 'Pi.window.fetch' },
+  ];
+
+  it('suppresses the exact Y4 production stack', () => {
+    assert.equal(beforeSend(makeEvent('Failed to fetch', 'TypeError', y4Stack)), null,
+      'a bare minified hop is the same DebugBear wrapper class as VC/VQ');
+  });
+
+  it('does NOT suppress a longer minified name in the same chunk', () => {
+    // The bound is what separates a trampoline hop from a real minified caller.
+    const event = makeEvent('Failed to fetch', 'TypeError', [
+      { filename: '/lpMwA9KpC6pf.js', lineno: 1, function: 'e' },
+      { filename: '/assets/panel-storage-91sIzezL.js', lineno: 2, function: 'loadPanels' },
+    ]);
+    assert.ok(beforeSend(event) !== null, 'a named function in the chunk is a real caller');
+  });
+
+  it('does NOT suppress a bare minified frame without a DebugBear frame present', () => {
+    // The collector frame is the reason these trampolines appear at all.
+    const event = makeEvent('Failed to fetch', 'TypeError', [
+      { filename: '/assets/panel-storage-91sIzezL.js', lineno: 2, function: 't' },
+    ]);
+    assert.ok(beforeSend(event) !== null, 'no collector frame means no trampoline explanation');
+  });
+});
+
+// ─── WORLDMONITOR-Y4 recurrence: ANONYMOUS trampoline hop ─────────────────────
+//
+// Fourth build-rename of the same VC/VQ/Y4 wrapper. The 2026-08-04 fix admitted
+// a bare minified hop (`t`), and every Y4 event before that deploy is suppressed
+// by it. Every event AFTER it still surfaced (14/14, 2026-08-12..13), each one
+// blocked by a single `panel-storage-*.js` frame Sentry recorded with NO
+// function name at all: a later Vite build emitted that hop anonymously.
+// `isTrampolineFrameFunction('')` was false, so one nameless frame defeated the
+// `.every()` and the whole class re-surfaced.
+//
+// Admitting '' is bounded by exactly the argument that already licenses the
+// bare-name tolerance: neither module backing these two chunks issues a fetch of
+// its own (tests/debugbear-trampoline-chunks.test.mjs fails if either ever
+// gains one), so a frame in them cannot be the real caller whether or not the
+// minifier kept a name for it. The chunk allowlist and the required collector
+// frame remain the load-bearing halves — the safety tests below pin both.
+describe('sentry beforeSend — Y4 anonymous trampoline hop', () => {
+  // Verbatim from event 2026-08-13T05:18:41Z (28/28 Y4 events carry a DebugBear frame).
+  const y4AnonStack = [
+    { filename: '/lpMwA9KpC6pf.js', lineno: 8, function: null },
+    { filename: '/lpMwA9KpC6pf.js', lineno: 1, function: null },
+    { filename: '/lpMwA9KpC6pf.js', lineno: 8, function: null },
+    { filename: '/lpMwA9KpC6pf.js', lineno: 1, function: null },
+    { filename: '/lpMwA9KpC6pf.js', lineno: 1, function: 't' },
+    { filename: '/assets/widget-store-CdO-mBNc.js', lineno: 2, function: 'Cn.window.fetch' },
+    { filename: '/assets/panel-storage-D-2Xh2lU.js', lineno: 2, function: null },
+    { filename: '/assets/panel-storage-D-2Xh2lU.js', lineno: 2, function: 'c' },
+  ];
+
+  it('suppresses the exact Y4 recurrence stack (anonymous hop)', () => {
+    assert.equal(beforeSend(makeEvent('Failed to fetch', 'TypeError', y4AnonStack)), null,
+      'an anonymous hop is the same DebugBear wrapper class as VC/VQ/Y4');
+  });
+
+  it('does NOT suppress an anonymous frame in a NON-allowlisted chunk', () => {
+    // The chunk allowlist is what stops '' from becoming a blanket bypass: any
+    // first-party module CAN emit an anonymous frame, and most of them do fetch.
+    const event = makeEvent('Failed to fetch', 'TypeError', [
+      { filename: '/lpMwA9KpC6pf.js', lineno: 1, function: 't' },
+      { filename: '/assets/runtime-BQi6MP9w.js', lineno: 2, function: null },
+    ]);
+    assert.ok(beforeSend(event) !== null,
+      'an anonymous frame outside the two fetch-free chunks is a real caller');
+  });
+
+  it('does NOT suppress an anonymous trampoline frame without a DebugBear frame', () => {
+    const event = makeEvent('Failed to fetch', 'TypeError', [
+      { filename: '/assets/panel-storage-D-2Xh2lU.js', lineno: 2, function: null },
+    ]);
+    assert.ok(beforeSend(event) !== null, 'no collector frame means no trampoline explanation');
+  });
+
+  // ── The RUNTIME shape of the anonymous hop: '?', not '' ─────────────────────
+  //
+  // The '' tolerance above was derived from Sentry's INGEST representation
+  // (anonymous frames display as function: null in the API), and the fixture
+  // built from it passed while production kept firing (WORLDMONITOR-Z6,
+  // build_shas at and after the fix's own merge commit). The SDK never hands
+  // beforeSend an empty name: @sentry/core stamps every parsed frame with
+  // `function: frame.function || UNKNOWN_FUNCTION` where UNKNOWN_FUNCTION is
+  // '?' (node_modules/@sentry/core/build/cjs/utils/stacktrace.js:115). So at
+  // runtime the anonymous hop is '?' — not \w, not '' — and the '' branch is
+  // dead code for this SDK version. These fixtures pin the true runtime shape;
+  // the null-shaped fixture above stays as the ingest-replay shape.
+  const y4RuntimeStack = [
+    { filename: '/lpMwA9KpC6pf.js', lineno: 8, function: '?' },
+    { filename: '/lpMwA9KpC6pf.js', lineno: 1, function: '?' },
+    { filename: '/lpMwA9KpC6pf.js', lineno: 8, function: '?' },
+    { filename: '/lpMwA9KpC6pf.js', lineno: 1, function: '?' },
+    { filename: '/lpMwA9KpC6pf.js', lineno: 1, function: 't' },
+    { filename: '/assets/widget-store-CxHYoOTa.js', lineno: 2, function: 'Cn.window.fetch' },
+    { filename: '/assets/panel-storage-Cz30-usJ.js', lineno: 2, function: '?' },
+    { filename: '/assets/panel-storage-Cz30-usJ.js', lineno: 2, function: 'c' },
+  ];
+
+  it("suppresses the runtime shape of the anonymous hop (SDK UNKNOWN_FUNCTION '?')", () => {
+    assert.equal(beforeSend(makeEvent('Failed to fetch', 'TypeError', y4RuntimeStack)), null,
+      "the SDK stamps anonymous frames as '?', which is what beforeSend actually receives");
+  });
+
+  it("does NOT suppress a '?' frame in a NON-allowlisted chunk", () => {
+    const event = makeEvent('Failed to fetch', 'TypeError', [
+      { filename: '/lpMwA9KpC6pf.js', lineno: 1, function: 't' },
+      { filename: '/assets/runtime-BQi6MP9w.js', lineno: 2, function: '?' },
+    ]);
+    assert.ok(beforeSend(event) !== null,
+      "a '?' frame outside the two fetch-free chunks is a real caller");
+  });
+
+  it("does NOT suppress a '?' trampoline frame without a DebugBear frame", () => {
+    const event = makeEvent('Failed to fetch', 'TypeError', [
+      { filename: '/assets/panel-storage-Cz30-usJ.js', lineno: 2, function: '?' },
+    ]);
+    assert.ok(beforeSend(event) !== null, 'no collector frame means no trampoline explanation');
+  });
+});
+
+// ─── WORLDMONITOR-WK: zero-frame RangeError confined to iOS ───────────────────
+//
+// 23 events / 20 users, 100% iOS, 21 inside the Google app's in-app WebView.
+// A blown stack is exactly when the SDK cannot collect frames, so zero frames
+// alone proves nothing — the OS gate is the load-bearing half.
+describe('sentry beforeSend — WK iOS zero-frame call-stack overflow', () => {
+  it('suppresses the exact WK shape on iOS', () => {
+    const event = makeEvent('Maximum call stack size exceeded.', 'RangeError', []);
+    assert.equal(beforeSend(event, IOS_NAVIGATOR), null, 'iOS in-app WebView recursion is not our bundle');
+  });
+
+  it('suppresses the WK shape on iPadOS desktop-mode (Macintosh UA + touch)', () => {
+    const event = makeEvent('Maximum call stack size exceeded.', 'RangeError', []);
+    assert.equal(beforeSend(event, IPADOS_NAVIGATOR), null, 'iPadOS is the same WebView family');
+  });
+
+  it('does NOT suppress the same message on a desktop OS', () => {
+    const event = makeEvent('Maximum call stack size exceeded.', 'RangeError', []);
+    assert.ok(beforeSend(event, DESKTOP_NAVIGATOR) !== null, 'a real recursion regression must still reach Sentry');
+  });
+
+  it('does NOT suppress an iOS call-stack overflow that carries a first-party frame', () => {
+    const event = makeEvent('Maximum call stack size exceeded.', 'RangeError', [firstPartyFrame()]);
+    assert.ok(beforeSend(event, IOS_NAVIGATOR) !== null, 'an attributable recursion is signal, not noise');
+  });
+
+  it('does NOT suppress an unrelated zero-frame iOS RangeError', () => {
+    const event = makeEvent('Invalid array length', 'RangeError', []);
+    assert.ok(beforeSend(event, IOS_NAVIGATOR) !== null, 'the gate is scoped to the call-stack message');
+  });
+
+  // The regression that let WORLDMONITOR-WK run for 44 events across seven builds:
+  // the gate read `event.contexts.os.name`, which the browser SDK never sets, and the
+  // old fixtures fabricated it. Pin BOTH directions so no future gate can pass a test
+  // via a field production does not supply.
+  it('ignores event.contexts.os entirely — a fabricated iOS context cannot suppress', () => {
+    const event = {
+      ...makeEvent('Maximum call stack size exceeded.', 'RangeError', []),
+      contexts: { os: { name: 'iOS', version: '18.0.0' } },
+    };
+    assert.ok(
+      beforeSend(event, DESKTOP_NAVIGATOR) !== null,
+      'contexts.os is ingest-derived and absent in beforeSend; it must not drive the gate',
+    );
+  });
+
+  it('suppresses on an iOS UA even with no contexts at all (the real production shape)', () => {
+    const event = makeEvent('Maximum call stack size exceeded.', 'RangeError', []);
+    assert.equal(event.contexts, undefined, 'production events reach beforeSend without an os context');
+    assert.equal(beforeSend(event, IOS_NAVIGATOR), null, 'the UA is the only platform signal available');
   });
 });

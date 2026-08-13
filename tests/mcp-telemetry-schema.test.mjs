@@ -1,5 +1,5 @@
-// Closed-key allowlist contract for the two MCP telemetry events
-// (`mcp.toolcall` + `mcp.tools_list_emitted`). The exported allowlists in
+// Closed-key allowlist contract for MCP telemetry events (`mcp.toolcall`,
+// `mcp.downstream`, `mcp.tools_list_emitted`, and `mcp.rate_limit_hit`). The exported allowlists in
 // api/mcp.ts are the schema of what is allowed to land in the log drain.
 // This file is what makes them load-bearing: any new top-level key on an
 // emitted JSON line that isn't in the matching allowlist fails by name,
@@ -82,6 +82,9 @@ describe('api/mcp.ts — telemetry redaction (closed-key allowlist)', () => {
   let handler;
   let MCP_TOOLCALL_TELEMETRY_KEYS;
   let MCP_TOOLS_LIST_TELEMETRY_KEYS;
+  let MCP_RATE_LIMIT_HIT_TELEMETRY_KEYS;
+  let MCP_DOWNSTREAM_TELEMETRY_KEYS;
+  let emitMcpRateLimitHit;
   let captured;
   let origLog;
 
@@ -94,6 +97,9 @@ describe('api/mcp.ts — telemetry redaction (closed-key allowlist)', () => {
     handler = mod.default;
     MCP_TOOLCALL_TELEMETRY_KEYS = mod.MCP_TOOLCALL_TELEMETRY_KEYS;
     MCP_TOOLS_LIST_TELEMETRY_KEYS = mod.MCP_TOOLS_LIST_TELEMETRY_KEYS;
+    MCP_RATE_LIMIT_HIT_TELEMETRY_KEYS = mod.MCP_RATE_LIMIT_HIT_TELEMETRY_KEYS;
+    MCP_DOWNSTREAM_TELEMETRY_KEYS = mod.MCP_DOWNSTREAM_TELEMETRY_KEYS;
+    emitMcpRateLimitHit = mod.emitMcpRateLimitHit;
     captured = [];
     origLog = console.log;
     console.log = (line) => captured.push(line);
@@ -113,6 +119,10 @@ describe('api/mcp.ts — telemetry redaction (closed-key allowlist)', () => {
     assert.ok(MCP_TOOLCALL_TELEMETRY_KEYS.length > 0, 'MCP_TOOLCALL_TELEMETRY_KEYS must be non-empty');
     assert.ok(Array.isArray(MCP_TOOLS_LIST_TELEMETRY_KEYS), 'MCP_TOOLS_LIST_TELEMETRY_KEYS must be exported as an array');
     assert.ok(MCP_TOOLS_LIST_TELEMETRY_KEYS.length > 0, 'MCP_TOOLS_LIST_TELEMETRY_KEYS must be non-empty');
+    assert.ok(Array.isArray(MCP_RATE_LIMIT_HIT_TELEMETRY_KEYS), 'MCP_RATE_LIMIT_HIT_TELEMETRY_KEYS must be exported as an array');
+    assert.ok(MCP_RATE_LIMIT_HIT_TELEMETRY_KEYS.length > 0, 'MCP_RATE_LIMIT_HIT_TELEMETRY_KEYS must be non-empty');
+    assert.ok(Array.isArray(MCP_DOWNSTREAM_TELEMETRY_KEYS), 'MCP_DOWNSTREAM_TELEMETRY_KEYS must be exported as an array');
+    assert.ok(MCP_DOWNSTREAM_TELEMETRY_KEYS.length > 0, 'MCP_DOWNSTREAM_TELEMETRY_KEYS must be non-empty');
   });
 
   it('declared allowlists exclude every request/response body key', () => {
@@ -125,7 +135,29 @@ describe('api/mcp.ts — telemetry redaction (closed-key allowlist)', () => {
         !MCP_TOOLS_LIST_TELEMETRY_KEYS.includes(forbidden),
         `MCP_TOOLS_LIST_TELEMETRY_KEYS must not include "${forbidden}" — request/response bodies are never logged`,
       );
+      assert.ok(
+        !MCP_RATE_LIMIT_HIT_TELEMETRY_KEYS.includes(forbidden),
+        `MCP_RATE_LIMIT_HIT_TELEMETRY_KEYS must not include "${forbidden}" — request/response bodies are never logged`,
+      );
+      assert.ok(
+        !MCP_DOWNSTREAM_TELEMETRY_KEYS.includes(forbidden),
+        `MCP_DOWNSTREAM_TELEMETRY_KEYS must not include "${forbidden}" — request/response bodies are never logged`,
+      );
     }
+  });
+
+  it('mcp.rate_limit_hit emitted line keys ⊆ MCP_RATE_LIMIT_HIT_TELEMETRY_KEYS', () => {
+    emitMcpRateLimitHit(
+      { kind: 'env_key', apiKey: VALID_KEY },
+      { dimension: 'mcp_minute_burst', limit: 60, windowSeconds: 60 },
+    );
+
+    const ev = captured.filter((l) => l && typeof l === 'object' && !Array.isArray(l) && l.tag === 'mcp.rate_limit_hit');
+    assert.equal(ev.length, 1, `expected exactly one mcp.rate_limit_hit line, got ${ev.length}`);
+    assert.equal(ev[0].user_id, null, 'env-key rate-limit telemetry must not log a raw user id');
+    assert.notEqual(ev[0].principal_id, VALID_KEY, 'env-key rate-limit telemetry must not log the raw API key');
+    const offending = Object.keys(ev[0]).filter((k) => !MCP_RATE_LIMIT_HIT_TELEMETRY_KEYS.includes(k));
+    assert.deepEqual(offending, [], `unauthorized telemetry keys on mcp.rate_limit_hit: ${offending.join(', ')} — add to MCP_RATE_LIMIT_HIT_TELEMETRY_KEYS or remove from the emit site`);
   });
 
   it('mcp.toolcall emitted line keys ⊆ MCP_TOOLCALL_TELEMETRY_KEYS', async () => {

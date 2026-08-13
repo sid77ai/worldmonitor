@@ -76,8 +76,16 @@ import { getCachedFuelShortageRegistry } from '@/shared/fuel-shortage-registry-s
 import { tokenizeForMatch, matchKeyword, matchesAnyKeyword, findMatchingKeywords } from '@/utils/keyword-match';
 import { t } from '@/services/i18n';
 import { debounce, rafSchedule, getCurrentTheme } from '@/utils/index';
+import { isInputPending, scheduleYield } from '@/utils/after-paint';
 import { showLayerWarning } from '@/utils/layer-warning';
 import { localizeMapLabels } from '@/utils/map-locale';
+import {
+  createCountryHoverQueryController,
+  resolveCountryForPointerInteraction,
+  shouldRenderTradeAnimationFrame,
+  shouldRunInputSensitiveMapWork,
+  type CountryHoverQueryController,
+} from './map/input-delay-interactions';
 import { getCachedMilitaryBases, preloadMilitaryBases } from '@/services/military-base-config';
 import {
   INTEL_HOTSPOTS,
@@ -111,8 +119,12 @@ import {
   bindLayerSearch,
   getLayerExplanation,
   hasCuratedLayerExplanation,
+  isLayerEntitled,
+  isLayerToggleAllowed,
+  sanitizeLockedLayers,
   type MapVariant,
 } from '@/config/map-layer-definitions';
+import { isProTierResolved } from '@/services/widget-store';
 import { renderLayerExplanationCard } from '@/utils/layer-explanation-card';
 import { getAuthState, subscribeAuthState } from '@/services/auth-state';
 import { onEntitlementChange } from '@/services/entitlements';
@@ -123,6 +135,11 @@ import { renderMilitaryVesselTooltipHtml } from './deckgl-tooltip-renderers';
 import { toApiUrl } from '@/services/runtime';
 import type { GetChokepointStatusResponse } from '@/services/supply-chain';
 import type { CommercialVesselReport } from '@/services/commercial-vessels';
+import type { ChinaCorridorControlTower } from '../../shared/china-corridor-control-towers';
+import {
+  projectChinaCorridorOverlay,
+  type ChinaCorridorOverlayProjection,
+} from './map/china-corridor-overlay';
 import {
   updateHotspotEscalation,
   getHotspotEscalation,
@@ -130,7 +147,6 @@ import {
   setCIIGetter,
   setGeoAlertGetter,
 } from '@/services/hotspot-escalation';
-import { getCountryScore } from '@/services/country-instability';
 import { getCachedCountryScoreValue } from '@/services/cached-risk-scores';
 import { getAlertsNearLocation } from '@/services/geo-convergence';
 import type { PositiveGeoEvent } from '@/services/positive-events-geo';
@@ -155,6 +171,16 @@ import { pinWebcam, isPinned } from '@/services/webcams/pinned-store';
 import type { WebcamEntry, WebcamCluster } from '@/generated/client/worldmonitor/webcam/v1/service_client';
 import { fetchWebcamImage } from '@/services/webcams';
 import { setTrustedHtml, trustedHtml } from '@/utils/dom-utils';
+import { summarizeRenderTiming, formatRenderTiming } from '@/components/map/render-timing';
+import { DeferredHeavyCommit } from '@/components/map/deferred-layer-commit';
+import {
+  type BBox,
+  type BoundedFeature,
+  culledIndices,
+  geometryBounds,
+  simplifyGeometry,
+  zoomToSimplifyTolerance,
+} from '@/components/map/conflict-zone-cull';
 import {
   createCountryClickGestureTracker,
   finishCountryClickGesture,
@@ -217,6 +243,12 @@ const VIEW_PRESETS: Record<DeckMapView, { longitude: number; latitude: number; z
   latam: { longitude: -60, latitude: -15, zoom: 3 },
   africa: { longitude: 20, latitude: 5, zoom: 3 },
   oceania: { longitude: 135, latitude: -25, zoom: 3.5 },
+};
+
+const VIEWPORT_MOVEMENT_EVENT_KEY = 'worldMonitorViewportGeneration';
+
+type ViewportMovementEventData = {
+  worldMonitorViewportGeneration?: unknown;
 };
 
 const MAP_INTERACTION_MODE: MapInteractionMode =
@@ -600,6 +632,7 @@ export class DeckGLMap {
   private highlightedMarkers: HighlightedMarker[] = [];
   private bypassArcData: BypassArcDatum[] = [];
   private scenarioState: ScenarioVisualState | null = null;
+  private selectedChinaCorridorOverlay: ChinaCorridorOverlayProjection | null = null;
   private affectedIso2Set: Set<string> = new Set();
   private positiveEvents: PositiveGeoEvent[] = [];
   private kindnessPoints: KindnessPoint[] = [];
@@ -616,6 +649,20 @@ export class DeckGLMap {
   private webcamData: Array<WebcamEntry | WebcamCluster> = [];
   private countriesGeoJsonData: FeatureCollection<Geometry> | null = null;
   private conflictZoneGeoJson: GeoJSON.FeatureCollection | null = null;
+  // #4561: all zone features + their precomputed bounds, built once (cheap — no
+  // tessellation); the viewport cull filters this into conflictZoneGeoJson.
+  private conflictZoneBounded: BoundedFeature[] | null = null;
+  // Keyed on the culled feature-index set + simplify tolerance (the FC's actual
+  // content), NOT the viewport — so a pan that leaves the visible set unchanged
+  // returns the same FeatureCollection ref and Object.is short-circuits the
+  // deck.gl re-tessellation (#4561 review P2).
+  private conflictZoneContentKey: string | null = null;
+  // #4601: countries features + precomputed bounds, built once (cheap — no
+  // tessellation); the viewport cull filters this for the choropleth layers,
+  // mirroring conflictZoneBounded. Invalidated with countriesGeoJsonData.
+  private countriesBounded: BoundedFeature[] | null = null;
+  private culledCountriesGeoJson: GeoJSON.FeatureCollection | null = null;
+  private culledCountriesContentKey = '';
 
   // CII choropleth data
   private ciiScoresMap: Map<string, { score: number; level: string }> = new Map();
@@ -685,13 +732,18 @@ export class DeckGLMap {
     const y = e.clientY - rect.top;
     const lngLat = this.maplibreMap.unproject([x, y]);
     if (!Number.isFinite(lngLat.lng)) return;
+    const country = resolveCountryForPointerInteraction(
+      { code: this.hoveredCountryIso2, name: this.hoveredCountryName },
+      this.hoverQueryThrottle?.isPending() ?? false,
+      () => this.resolveCountryFromCoordinate(lngLat.lng, lngLat.lat),
+    );
     this.onMapContextMenu({
       lat: lngLat.lat,
       lon: lngLat.lng,
       screenX: e.clientX,
       screenY: e.clientY,
-      countryCode: this.hoveredCountryIso2 ?? undefined,
-      countryName: this.hoveredCountryName ?? undefined,
+      countryCode: country?.code,
+      countryName: country?.name,
     });
   };
   private onLayerChange?: (layer: keyof MapLayers, enabled: boolean, source: 'user' | 'programmatic') => void;
@@ -711,6 +763,21 @@ export class DeckGLMap {
   private renderPaused = false;
   private renderPending = false;
   private webglLost = false;
+  /** Stable empty GeoJSON for the immediate (pre-defer) frame of a heavy layer (#4558). */
+  private readonly emptyHeavyData: GeoJSON.FeatureCollection = { type: 'FeatureCollection', features: [] };
+  /**
+   * Two-phase heavy-layer commit (#4558). On the interaction-attributed frame
+   * heavy layers render their previously-committed (or empty) data; the real
+   * data is committed on a deferred (yielded) frame so the deck.gl tessellation
+   * lands off the measured frame. The gate skips the defer when data is unchanged.
+   */
+  private readonly heavyGate = new DeferredHeavyCommit<unknown>({
+    // Yield the deferred heavy-layer flush off the interaction frame via
+    // scheduler.yield (ahead of clamped timers, behind queued input) — #5042 U4.
+    schedule: (fn) => scheduleYield(fn),
+    isAlive: () => !this.renderPaused && !this.webglLost && !!this.maplibreMap,
+    onCommit: () => this.updateLayers(true),
+  });
   private destroyed = false;
   private usedFallbackStyle = false;
   private readonly chrome: boolean;
@@ -766,6 +833,12 @@ export class DeckGLMap {
     this.render();
   };
   private moveTimeoutId: ReturnType<typeof setTimeout> | null = null;
+  private viewportSettleTimeoutId: ReturnType<typeof setTimeout> | null = null;
+  private viewportSettledPromise: Promise<boolean> = Promise.resolve(true);
+  private resolveViewportSettled: ((completed: boolean) => void) | null = null;
+  private viewportTarget: { lat: number; lon: number; zoom: number } | null = null;
+  private viewportSettleDeadline = 0;
+  private viewportMovementGeneration = 0;
   /** Target center set eagerly by setView() so getCenter() returns the correct
    *  destination before moveend fires, preventing stale intermediate coords
    *  from being written to the URL during flyTo. Cleared on moveend. */
@@ -787,15 +860,13 @@ export class DeckGLMap {
     this.debouncedRebuildLayers = debounce(() => {
       if (this.renderPaused || this.webglLost || !this.maplibreMap) return;
       this.maplibreMap.resize();
-      try { this.deckOverlay?.setProps({ layers: this.buildLayers() }); } catch { /* map mid-teardown */ }
-      this.maplibreMap.triggerRepaint();
+      this.updateLayers();
     }, 150);
     this.debouncedFetchBases = debounce(() => this.fetchServerBases(), 300);
     this.debouncedFetchAircraft = debounce(() => this.fetchViewportAircraft(), 500);
     this.rafUpdateLayers = rafSchedule(() => {
       if (this.renderPaused || this.webglLost || !this.maplibreMap) return;
-      try { this.deckOverlay?.setProps({ layers: this.buildLayers() }); } catch { /* map mid-teardown */ }
-      this.maplibreMap?.triggerRepaint();
+      this.updateLayers();
     });
 
     this.setupDOM();
@@ -1147,7 +1218,7 @@ export class DeckGLMap {
 
     this.deckOverlay = new MapboxOverlay({
       interleaved: true,
-      layers: this.buildLayers(),
+      layers: this.buildLayers(true),
       getTooltip: (info: PickingInfo) => this.getTooltip(info),
       onClick: (info: PickingInfo) => this.handleClick(info),
       pickingRadius: 10,
@@ -1160,7 +1231,7 @@ export class DeckGLMap {
         if (error.message.includes('satellite-imagery-layer')) {
           this.satelliteImageryLayerFailed = true;
           console.warn('[DeckGLMap] Satellite imagery layer failed (likely Intel GPU driver incompatibility) — rebuilding layer stack without it');
-          try { this.deckOverlay?.setProps({ layers: this.buildLayers() }); } catch { /* map mid-teardown */ }
+          this.updateLayers();
         }
       },
     });
@@ -1174,7 +1245,14 @@ export class DeckGLMap {
       }
     });
 
-    this.maplibreMap.on('moveend', () => {
+    this.maplibreMap.on('moveend', (event) => {
+      // Snapshot before publishing state: a synchronous subscriber can start a
+      // newer movement, and this old event must never settle that generation.
+      const viewportMovementGeneration = this.viewportTarget
+        ? this.viewportMovementGeneration
+        : null;
+      const eventGeneration = (event as unknown as ViewportMovementEventData)[VIEWPORT_MOVEMENT_EVENT_KEY];
+      if (eventGeneration !== undefined && eventGeneration !== viewportMovementGeneration) return;
       this.pendingCenter = null;
       this.lastSCZoom = -1;
       this.rafUpdateLayers();
@@ -1182,6 +1260,11 @@ export class DeckGLMap {
       this.debouncedFetchAircraft();
       this.state.zoom = this.maplibreMap?.getZoom() ?? this.state.zoom;
       this.onStateChange?.(this.getState());
+      if (viewportMovementGeneration !== null) {
+        queueMicrotask(() => {
+          this.trySettleViewportMovement(true, viewportMovementGeneration);
+        });
+      }
       if (this.state.layers.satellites) {
         if (this.imagerySearchTimer) clearTimeout(this.imagerySearchTimer);
         this.imagerySearchTimer = setTimeout(() => this.fetchImageryForViewport(), 500);
@@ -1728,7 +1811,7 @@ export class DeckGLMap {
     return zoom >= threshold.minZoom;
   }
 
-  private buildLayers(): LayersList {
+  private buildLayers(deferHeavy = false): LayersList {
     const startTime = performance.now();
     // Refresh theme-aware overlay colors on each rebuild
     COLORS = getOverlayColors();
@@ -1771,6 +1854,10 @@ export class DeckGLMap {
     } else {
       if (this.dayNightIntervalId) this.stopDayNightTimer();
       this.layerCache.delete('day-night-layer');
+    }
+
+    if (this.selectedChinaCorridorOverlay) {
+      layers.push(...this.createChinaCorridorSelectionLayers(this.selectedChinaCorridorOverlay));
     }
 
     // Undersea cables layer
@@ -1839,9 +1926,12 @@ export class DeckGLMap {
       this.layerCache.delete('live-tankers-layer');
     }
 
-    // Conflict zones layer
+    // Conflict zones layer — heavy GeoJson tessellation routed through the
+    // two-phase commit so it lands off the interaction frame (#4558).
     if (mapLayers.conflicts) {
-      layers.push(this.createConflictZonesLayer());
+      layers.push(this.createConflictZonesLayer(
+        this.resolveHeavyData('conflict', () => this.buildConflictZoneGeoJson(), deferHeavy, this.emptyHeavyData),
+      ));
     }
 
 
@@ -2617,10 +2707,25 @@ export class DeckGLMap {
     });
   }
 
-  private buildConflictZoneGeoJson(): GeoJSON.FeatureCollection {
-    if (this.conflictZoneGeoJson) return this.conflictZoneGeoJson;
+  /**
+   * All conflict-zone features paired with their bounds, built once and cached.
+   * Cheap (feature construction + a bounds scan — no tessellation); invalidated
+   * with the culled cache on countries-geometry load. The heavy per-zone cost
+   * (country-multipolygon tessellation) is only paid for the culled subset in
+   * `buildConflictZoneGeoJson`.
+   */
+  private buildAllConflictZoneFeatures(): BoundedFeature[] {
+    if (this.conflictZoneBounded) return this.conflictZoneBounded;
 
-    const features: GeoJSON.Feature[] = [];
+    const bounded: BoundedFeature[] = [];
+    // A feature with no computable bounds (empty/degenerate geometry) is
+    // intentionally excluded — deck.gl skips such geometry anyway, and it can't
+    // be viewport-tested. CONFLICT_ZONES + country features are always valid, so
+    // this is a safety guard, not an expected drop.
+    const push = (feature: GeoJSON.Feature): void => {
+      const bounds = geometryBounds(feature.geometry);
+      if (bounds) bounded.push({ bounds, feature });
+    };
 
     for (const zone of CONFLICT_ZONES) {
       const isoCodes = CONFLICT_COUNTRY_ISO[zone.id];
@@ -2631,7 +2736,7 @@ export class DeckGLMap {
           const code = feature.properties?.['ISO3166-1-Alpha-2'];
           if (typeof code !== 'string' || !isoCodes.includes(code)) continue;
 
-          features.push({
+          push({
             type: 'Feature',
             properties: { id: zone.id, name: zone.name, intensity: zone.intensity },
             geometry: feature.geometry,
@@ -2642,25 +2747,136 @@ export class DeckGLMap {
 
       if (usedCountryGeometry) continue;
 
-      features.push({
+      push({
         type: 'Feature',
         properties: { id: zone.id, name: zone.name, intensity: zone.intensity },
         geometry: { type: 'Polygon', coordinates: [ensureClosedRing(zone.coords)] },
       });
     }
 
+    this.conflictZoneBounded = bounded;
+    return bounded;
+  }
+
+  /**
+   * #4561: bound the conflict-zone tessellation to the current viewport. Only
+   * zones whose bounds intersect the (padded) viewport are handed to deck.gl, so
+   * the synchronous tessellation cost scales with what's on screen — not the
+   * global zone set. Cached by a quantized viewport key so a small pan reuses the
+   * previous cull; `moveend` already re-runs `buildLayers`, refreshing the key.
+   * At world/low zoom every zone is included (culling can't reduce the count
+   * there — that case is bounded by low-zoom simplification, U2).
+   */
+  private buildConflictZoneGeoJson(): GeoJSON.FeatureCollection {
+    const bounded = this.buildAllConflictZoneFeatures();
+
+    const mapBounds = this.maplibreMap?.getBounds();
+    if (!mapBounds) {
+      const key = 'preinit';
+      if (key === this.conflictZoneContentKey && this.conflictZoneGeoJson) {
+        return this.conflictZoneGeoJson;
+      }
+      // Pre-map-init: no viewport to cull against — render all (prior behavior).
+      this.conflictZoneGeoJson = { type: 'FeatureCollection', features: bounded.map((b) => b.feature) };
+      this.conflictZoneContentKey = key;
+      return this.conflictZoneGeoJson;
+    }
+
+    // getBounds() lng stays in the zone-data lng range only because both map
+    // inits set renderWorldCopies: false — off-copy zones genuinely aren't drawn,
+    // so culling them is correct. Flipping that flag would need the cull to
+    // handle wrapped longitudes (#4561 review P3-a).
+    const viewport: BBox = [
+      mapBounds.getWest(), mapBounds.getSouth(), mapBounds.getEast(), mapBounds.getNorth(),
+    ];
+    const zoom = this.maplibreMap?.getZoom() ?? 2;
+    const tolerance = zoomToSimplifyTolerance(zoom);
+
+    // The cull (bbox tests over the static zone set) is cheap and runs every
+    // build; the content key = culled index set + tolerance captures exactly what
+    // the FeatureCollection contains, so an unchanged visible set reuses the
+    // cached FC ref and the deck.gl re-tessellation short-circuits (review P2).
+    const indices = culledIndices(bounded, viewport);
+    const contentKey = `${tolerance.toFixed(4)}:${indices.join(',')}`;
+    if (contentKey === this.conflictZoneContentKey && this.conflictZoneGeoJson) {
+      return this.conflictZoneGeoJson;
+    }
+
+    // U2: at world/low zoom the cull can't reduce the count, so RDP-simplify the
+    // (invisible-at-this-zoom) sub-pixel vertices to bound tessellation. New
+    // geometry objects — never mutate the shared country geometry.
+    const features: GeoJSON.Feature[] = indices.map((i) => {
+      const feature = bounded[i]?.feature;
+      if (!feature) return null;
+      return tolerance > 0 ? { ...feature, geometry: simplifyGeometry(feature.geometry, tolerance) } : feature;
+    }).filter((f): f is GeoJSON.Feature => f !== null);
+
     this.conflictZoneGeoJson = { type: 'FeatureCollection', features };
+    this.conflictZoneContentKey = contentKey;
     return this.conflictZoneGeoJson;
   }
 
-  private createConflictZonesLayer(): GeoJsonLayer {
+  /**
+   * Viewport-culled countries geojson for the choropleth layers (#4601). Mirrors the
+   * conflict-zone cull (#4561): build the bounded set once, cull to the current
+   * viewport, and content-key cache so an unchanged visible set reuses the FC ref
+   * (Object.is short-circuits the deck.gl re-tessellation). Re-culled on pan/zoom via
+   * updateLayers(). Cull-only — no RDP simplify, so country borders stay crisp; at
+   * world/low zoom every country is visible so the full ref is returned unchanged.
+   */
+  private getCulledCountriesGeoJson(): GeoJSON.FeatureCollection | null {
+    const data = this.countriesGeoJsonData;
+    if (!data) return null;
+    if (!this.countriesBounded) {
+      const bounded: BoundedFeature[] = [];
+      for (const feature of data.features) {
+        const bounds = geometryBounds(feature.geometry);
+        if (bounds) bounded.push({ bounds, feature });
+      }
+      this.countriesBounded = bounded;
+    }
+    const mapBounds = this.maplibreMap?.getBounds();
+    if (!mapBounds) return data; // pre-map-init: no viewport — render all (prior behavior)
+    const viewport: BBox = [
+      mapBounds.getWest(), mapBounds.getSouth(), mapBounds.getEast(), mapBounds.getNorth(),
+    ];
+    const indices = culledIndices(this.countriesBounded, viewport);
+    // All countries visible (world/low zoom) — return the full ref, no new FC alloc.
+    if (indices.length === this.countriesBounded.length) return data;
+    const contentKey = indices.join(',');
+    if (contentKey === this.culledCountriesContentKey && this.culledCountriesGeoJson) {
+      return this.culledCountriesGeoJson;
+    }
+    const features = indices.map((i) => this.countriesBounded![i]!.feature);
+    this.culledCountriesGeoJson = { type: 'FeatureCollection', features };
+    this.culledCountriesContentKey = contentKey;
+    return this.culledCountriesGeoJson;
+  }
+
+  /**
+   * Two-phase heavy-layer data (#4558). On the immediate (deferHeavy) frame,
+   * stage the freshly-computed data and render the previously-committed value
+   * (or `empty` on first build) so the heavy deck.gl tessellation is deferred;
+   * the gate's deferred pass (deferHeavy=false) renders the committed real data.
+   * Unchanged data short-circuits in the gate (no extra frame).
+   */
+  private resolveHeavyData<T>(key: string, compute: () => T, deferHeavy: boolean, empty: T): T {
+    if (deferHeavy) {
+      const real = compute();
+      this.heavyGate.stage(key, real);
+      return (this.heavyGate.present(key) as T | undefined) ?? empty;
+    }
+    return (this.heavyGate.present(key) as T | undefined) ?? compute();
+  }
+
+  private createConflictZonesLayer(data: GeoJSON.FeatureCollection): GeoJsonLayer {
     const cacheKey = this.countriesGeoJsonData
       ? 'conflict-zones-layer-country-geometry'
       : 'conflict-zones-layer';
 
     const layer = new GeoJsonLayer({
       id: cacheKey,
-      data: this.buildConflictZoneGeoJson(),
+      data,
       filled: true,
       stroked: true,
       getFillColor: () => COLORS.conflict,
@@ -4201,7 +4417,10 @@ export class DeckGLMap {
         return;
       }
       this.pulseTime = now;
-      this.rafUpdateLayers();
+      // Steady-state pulse rebuild: skip when input is queued (#5042 U2). The
+      // terminal settle branch above is never guarded — it must commit the
+      // static end state. pulseTime still advances so no visual state is lost.
+      if (shouldRunInputSensitiveMapWork(isInputPending)) this.rafUpdateLayers();
     }, PULSE_UPDATE_INTERVAL_MS);
   }
 
@@ -4383,7 +4602,7 @@ export class DeckGLMap {
     const scores = this.happinessScores;
     return new GeoJsonLayer({
       id: 'happiness-choropleth-layer',
-      data: this.countriesGeoJsonData,
+      data: this.getCulledCountriesGeoJson() ?? this.countriesGeoJsonData,
       filled: true,
       stroked: true,
       getFillColor: (feature: { properties?: Record<string, unknown> }) => {
@@ -4416,7 +4635,7 @@ export class DeckGLMap {
     const colors = CII_LEVEL_COLORS;
     return new GeoJsonLayer({
       id: 'cii-choropleth-layer',
-      data: this.countriesGeoJsonData,
+      data: this.getCulledCountriesGeoJson() ?? this.countriesGeoJsonData,
       filled: true,
       stroked: true,
       getFillColor: (feature: { properties?: Record<string, unknown> }) => {
@@ -4437,7 +4656,7 @@ export class DeckGLMap {
     const scores = this.resilienceScoresMap;
     return new GeoJsonLayer({
       id: 'resilience-choropleth-layer',
-      data: this.countriesGeoJsonData,
+      data: this.getCulledCountriesGeoJson() ?? this.countriesGeoJsonData,
       filled: true,
       stroked: true,
       getFillColor: (feature: { properties?: Record<string, unknown> }) => {
@@ -4457,7 +4676,7 @@ export class DeckGLMap {
     if (!this.countriesGeoJsonData) return null;
     return new GeoJsonLayer({
       id: 'sanctions-choropleth-layer',
-      data: this.countriesGeoJsonData,
+      data: this.getCulledCountriesGeoJson() ?? this.countriesGeoJsonData,
       filled: true,
       stroked: false,
       getFillColor: (feature: { properties?: Record<string, unknown> }) => {
@@ -4476,7 +4695,7 @@ export class DeckGLMap {
     if (!this.affectedIso2Set.size || !this.countriesGeoJsonData) return null;
     return new GeoJsonLayer({
       id: 'scenario-heat-layer',
-      data: this.countriesGeoJsonData,
+      data: this.getCulledCountriesGeoJson() ?? this.countriesGeoJsonData,
       stroked: false,
       filled: true,
       extruded: false,
@@ -4673,7 +4892,7 @@ export class DeckGLMap {
       case 'natural-events-layer':
         return { html: `<div class="deckgl-tooltip"><strong>${text(obj.title)}</strong><br/>${text(obj.category || t('components.deckgl.tooltip.naturalEvent'))}</div>` };
       case 'storm-centers-layer':
-        return { html: `<div class="deckgl-tooltip"><strong>${text(obj.stormName || obj.title)}</strong><br/>${text(obj.classification || '')} ${obj.windKt ? obj.windKt + ' kt' : ''}</div>` };
+        return { html: `<div class="deckgl-tooltip"><strong>${text(obj.stormName || obj.title)}</strong><br/>${text(obj.classification || '')} ${obj.windKt ? obj.windKt + ` kt${obj.windAveragingPeriodMinutes ? ` (${obj.windAveragingPeriodMinutes}-minute mean)` : ''}` : ''}</div>` };
       case 'storm-forecast-track-layer':
         return { html: `<div class="deckgl-tooltip"><strong>${text(obj.stormName)}</strong><br/>${t('popups.naturalEvent.classification')}: Forecast Track</div>` };
       case 'storm-past-track-layer':
@@ -4712,7 +4931,7 @@ export class DeckGLMap {
         const lvlColor = item.alertLevel === 'alert' ? '#e74c3c' : item.alertLevel === 'warning' ? '#e67e22' : '#f1c40f';
         const casesHtml = item.cases ? ` | ${item.cases} case${item.cases !== 1 ? 's' : ''}` : '';
         const dateStr = new Date(item.publishedAt).toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' });
-        const metaHtml = `<br/><span style="opacity:.6;font-size:11px">${text(item.sourceName || '')} | ${dateStr}${casesHtml}</span>`;
+        const metaHtml = `<br/><span style="opacity:.6;font-size:calc(11px * var(--wm-panel-effective-scale, 1))">${text(item.sourceName || '')} | ${dateStr}${casesHtml}</span>`;
         const summaryHtml = item.summary ? `<br/><span style="opacity:.75">${text(item.summary.slice(0, 100))}${item.summary.length > 100 ? '…' : ''}</span>` : '';
         return { html: `<div class="deckgl-tooltip"><strong style="color:${lvlColor}">${text(item.alertLevel.toUpperCase())}</strong> ${text(item.disease)}<br/>${text(item.location)}${summaryHtml}${metaHtml}</div>` };
       }
@@ -4758,7 +4977,7 @@ export class DeckGLMap {
       case 'ais-disruptions-layer':
         return { html: `<div class="deckgl-tooltip"><strong>AIS ${text(obj.type || t('components.deckgl.tooltip.disruption'))}</strong><br/>${text(obj.severity)} ${t('popups.severity')}<br/>${text(obj.description)}</div>` };
       case 'gps-jamming-layer':
-        return { html: `<div class="deckgl-tooltip"><strong>GPS Jamming</strong><br/>${text(obj.level)} · NP avg: ${Number(obj.npAvg).toFixed(2)}<br/>H3: ${text(obj.h3)}</div>` };
+        return { html: `<div class="deckgl-tooltip"><strong>GPS Jamming</strong><br/>${text(obj.level)} · aircraft affected: ${Number(obj.pct).toFixed(1)}%<br/>H3: ${text(obj.h3)}</div>` };
       case 'cable-advisories-layer': {
         const cableName = UNDERSEA_CABLES.find(c => c.id === obj.cableId)?.name || obj.cableId;
         return { html: `<div class="deckgl-tooltip"><strong>${text(cableName)}</strong><br/>${text(obj.severity || t('components.deckgl.tooltip.advisory'))}<br/>${text(obj.description)}</div>` };
@@ -4886,11 +5105,12 @@ export class DeckGLMap {
         let country: { code: string; name: string } | null = null;
         if (isChoropleth && info.object?.properties) {
           country = { code: info.object.properties['ISO3166-1-Alpha-2'] as string, name: info.object.properties.name as string };
-        } else if (this.hoveredCountryIso2 && this.hoveredCountryName) {
-          // Use pre-resolved hover state for instant response
-          country = { code: this.hoveredCountryIso2, name: this.hoveredCountryName };
         } else {
-          country = this.resolveCountryFromCoordinate(lon, lat);
+          country = resolveCountryForPointerInteraction(
+            { code: this.hoveredCountryIso2, name: this.hoveredCountryName },
+            this.hoverQueryThrottle?.isPending() ?? false,
+            () => this.resolveCountryFromCoordinate(lon, lat),
+          );
         }
         // Only fire if we have a country — ocean/no-country clicks are silently ignored
         if (country?.code && country?.name) {
@@ -5381,37 +5601,63 @@ export class DeckGLMap {
 
     this.container.appendChild(toggles);
 
-    // Unlock premium layers when Pro status resolves. Pro can come from EITHER:
-    //   1. Clerk role === 'pro' (subscribeAuthState fires on Clerk changes)
-    //   2. Convex entitlement tier >= 1 (onEntitlementChange fires on Convex changes)
-    // Subscribing to BOTH covers Dodo subscribers whose Pro flag arrives via
-    // Convex (NOT via Clerk role). User-reported on energy.worldmonitor.app:
-    // "Pro Monthly" in settings UI but Resilience layer still showed the lock
-    // because subscribeAuthState alone never fires on Convex transitions.
-    //
-    // Whichever signal resolves Pro first does the unlock; the other becomes
-    // a no-op (early-return when not Pro; no-op .remove on already-removed
-    // class). queueMicrotask defers self-unsubscribe so both _unsubscribe*
-    // assignments complete before the unsubscribe runs. Greptile P2 fix:
-    // single helper instead of duplicated callback bodies.
-    const unlockIfPro = (): void => {
-      if (!hasPremiumAccess(getAuthState())) return;
-      toggles.querySelectorAll('.layer-toggle-locked').forEach(label => {
-        label.classList.remove('layer-toggle-locked');
-        const input = label.querySelector('input') as HTMLInputElement | null;
-        if (input) input.disabled = false;
-        const labelSpan = label.querySelector('.toggle-label');
-        if (labelSpan) labelSpan.textContent = labelSpan.textContent!.replace(' \uD83D\uDD12', '');
+    const lockedLayerControls = layerConfig
+      .filter(({ premium }) => premium === 'locked')
+      .map(({ key, label }) => {
+        const control = toggles.querySelector(`.layer-toggle[data-layer="${key}"]`);
+        return {
+          key,
+          label,
+          control,
+          input: control?.querySelector('input') as HTMLInputElement | null,
+          labelSpan: control?.querySelector('.toggle-label') as HTMLElement | null,
+        };
       });
-      queueMicrotask(() => {
-        this._unsubscribeAuthState?.();
-        this._unsubscribeAuthState = null;
-        this._unsubscribeEntitlement?.();
-        this._unsubscribeEntitlement = null;
-      });
+    let lastPremiumUnlocked: boolean | null = null;
+    let lastSettledFree: boolean | null = null;
+
+    // Reconcile premium controls whenever either entitlement signal changes.
+    // Pro can come from Clerk role or the Convex entitlement snapshot, and
+    // both subscriptions must remain live: a user can later downgrade or sign
+    // out after unlocking a layer. The initial pending state stays visually
+    // locked, but it must not be persisted as free until the tier settles (or
+    // App's bounded fallback explicitly heals it).
+    const syncPremiumLayerControls = (): void => {
+      const premiumUnlocked = hasPremiumAccess(getAuthState());
+      const settledFree = isProTierResolved() && !premiumUnlocked;
+      if (premiumUnlocked === lastPremiumUnlocked && settledFree === lastSettledFree) return;
+      lastPremiumUnlocked = premiumUnlocked;
+      lastSettledFree = settledFree;
+      let stateChanged = false;
+
+      for (const { key, label: layerLabel, control, input, labelSpan } of lockedLayerControls) {
+        if (!control) continue;
+        const locked = !premiumUnlocked;
+        control.classList.toggle('layer-toggle-locked', locked);
+        if (input) {
+          input.disabled = locked;
+          if (settledFree && this.state.layers[key]) {
+            this.state.layers[key] = false;
+            input.checked = false;
+            this.setLayerReady(key, false);
+            this.onLayerChange?.(key, false, 'programmatic');
+            stateChanged = true;
+          }
+        }
+
+        if (labelSpan) {
+          labelSpan.textContent = locked ? `${layerLabel} 🔒` : layerLabel;
+        }
+      }
+
+      if (stateChanged) {
+        this.render();
+        this.updateLegend();
+        this.enforceLayerLimit();
+      }
     };
-    this._unsubscribeAuthState = subscribeAuthState(() => unlockIfPro());
-    this._unsubscribeEntitlement = onEntitlementChange(() => unlockIfPro());
+    this._unsubscribeAuthState = subscribeAuthState(syncPremiumLayerControls);
+    this._unsubscribeEntitlement = onEntitlementChange(syncPremiumLayerControls);
 
     // Bind toggle events
     toggles.querySelectorAll('.layer-toggle input').forEach(input => {
@@ -5419,6 +5665,10 @@ export class DeckGLMap {
         const layer = (input as HTMLInputElement).closest('.layer-toggle')?.getAttribute('data-layer') as keyof MapLayers;
         if (layer) {
           const enabled = (input as HTMLInputElement).checked;
+          if (!isLayerToggleAllowed(layer, this.state.layers[layer], hasPremiumAccess(getAuthState()))) {
+            (input as HTMLInputElement).checked = Boolean(this.state.layers[layer]);
+            return;
+          }
           const prevRadar = this.state.layers.weather;
           const prevCyber = this.state.layers.cyberThreats;
           if (enabled && (layer === 'resilienceScore' || layer === 'ciiChoropleth')) {
@@ -5775,11 +6025,11 @@ export class DeckGLMap {
     ciiLegend.id = 'ciiChoroplethLegend';
     ciiLegend.style.display = this.state.layers.ciiChoropleth ? 'block' : 'none';
     setTrustedHtml(ciiLegend, trustedHtml(`
-      <span class="legend-label-title" style="font-size:9px;letter-spacing:0.5px;">CII SCALE</span>
+      <span class="legend-label-title" style="font-size:calc(9px * var(--wm-panel-effective-scale, 1));letter-spacing:0.5px;">CII SCALE</span>
       <div style="display:flex;align-items:center;gap:2px;margin-top:2px;">
         <div style="width:100%;height:8px;border-radius:3px;background:linear-gradient(to right,#28b33e,#dcc030,#e87425,#dc2626,#7f1d1d);"></div>
       </div>
-      <div style="display:flex;justify-content:space-between;font-size:8px;opacity:0.7;margin-top:1px;">
+      <div style="display:flex;justify-content:space-between;font-size:calc(8px * var(--wm-panel-effective-scale, 1));opacity:0.7;margin-top:1px;">
         <span>0</span><span>31</span><span>51</span><span>66</span><span>81</span><span>100</span>
       </div>
     `, "legacy direct innerHTML migration"));
@@ -5840,17 +6090,28 @@ export class DeckGLMap {
     }
   }
 
-  private updateLayers(): void {
+  private updateLayers(deferred = false): void {
     if (this.renderPaused || this.webglLost || !this.maplibreMap) return;
     const startTime = performance.now();
+    let jsBuild = 0;
+    let layerCount = 0;
     try {
-      this.deckOverlay?.setProps({ layers: this.buildLayers() });
+      const buildStart = performance.now();
+      // Immediate pass defers heavy data (deferHeavy=true); the gate's deferred
+      // pass (deferred=true) commits the real heavy data (#4558).
+      const built = this.buildLayers(!deferred);
+      jsBuild = performance.now() - buildStart;
+      layerCount = built.length;
+      this.deckOverlay?.setProps({ layers: built });
     } catch { /* map may be mid-teardown (null.getProjection) */ }
-    this.maplibreMap.triggerRepaint();
-    const elapsed = performance.now() - startTime;
-    if (import.meta.env.DEV && elapsed > 16) {
-      console.warn(`[DeckGLMap] updateLayers took ${elapsed.toFixed(2)}ms (>16ms budget)`);
+    if (import.meta.env.DEV) {
+      // Attribute a slow frame to our JS build vs deck.gl's commit (#4558).
+      // Sample total BEFORE triggerRepaint() so the deckCommit bucket isolates
+      // setProps tessellation and doesn't absorb the repaint-schedule cost.
+      const summary = summarizeRenderTiming({ total: performance.now() - startTime, jsBuild, layerCount });
+      if (summary.overBudget) console.warn(formatRenderTiming(summary));
     }
+    this.maplibreMap.triggerRepaint();
     this.updateZoomHints();
   }
 
@@ -5865,6 +6126,86 @@ export class DeckGLMap {
     }
   }
 
+  private markViewportMoving(target: { lat: number; lon: number; zoom: number }, fallbackMs: number): number {
+    // Every concrete renderer command owns a distinct settlement generation.
+    // This also catches renderer-local controls that bypass MapContainer's
+    // facade token: superseding them must never make the older caller succeed.
+    this.resolveViewportSettled?.(false);
+    this.viewportSettledPromise = new Promise((resolve) => {
+      this.resolveViewportSettled = resolve;
+    });
+    const generation = ++this.viewportMovementGeneration;
+    this.viewportTarget = target;
+    this.viewportSettleDeadline = Date.now() + 15_000;
+    if (this.viewportSettleTimeoutId) clearTimeout(this.viewportSettleTimeoutId);
+    // MapLibre normally resolves this through moveend. The timer only resolves
+    // when the live camera actually reached the requested target; background
+    // tabs may throttle animation frames while allowing timers to continue.
+    this.viewportSettleTimeoutId = setTimeout(
+      () => this.trySettleViewportMovement(false, generation),
+      fallbackMs,
+    );
+    return generation;
+  }
+
+  private trySettleViewportMovement(
+    finalMovementEvent = false,
+    generation = this.viewportMovementGeneration,
+  ): void {
+    if (generation !== this.viewportMovementGeneration) return;
+    if (this.destroyed) {
+      this.settleViewportMovement(false, generation);
+      return;
+    }
+    const target = this.viewportTarget;
+    const center = this.maplibreMap?.getCenter();
+    const zoom = this.maplibreMap?.getZoom();
+    const longitudeDelta = target && center
+      ? Math.abs((((center.lng - target.lon) + 540) % 360) - 180)
+      : Number.POSITIVE_INFINITY;
+    const atTarget = Boolean(target && center && zoom != null
+      && Math.abs(center.lat - target.lat) <= 0.0001
+      && longitudeDelta <= 0.0001
+      && Math.abs(zoom - target.zoom) <= 0.01);
+    if (!this.maplibreMap?.isMoving() && atTarget) {
+      this.settleViewportMovement(true, generation);
+      return;
+    }
+    if (finalMovementEvent && !this.maplibreMap?.isMoving()) {
+      this.settleViewportMovement(false, generation);
+      return;
+    }
+    if (Date.now() >= this.viewportSettleDeadline) {
+      this.settleViewportMovement(false, generation);
+      return;
+    }
+    this.viewportSettleTimeoutId = setTimeout(
+      () => this.trySettleViewportMovement(false, generation),
+      100,
+    );
+  }
+
+  private settleViewportMovement(
+    completed: boolean,
+    generation = this.viewportMovementGeneration,
+  ): void {
+    if (generation !== this.viewportMovementGeneration) return;
+    if (this.viewportSettleTimeoutId) {
+      clearTimeout(this.viewportSettleTimeoutId);
+      this.viewportSettleTimeoutId = null;
+    }
+    this.viewportTarget = null;
+    this.viewportSettleDeadline = 0;
+    this.viewportMovementGeneration++;
+    const resolve = this.resolveViewportSettled;
+    this.resolveViewportSettled = null;
+    resolve?.(completed);
+  }
+
+  public whenViewportSettled(): Promise<boolean> {
+    return this.viewportSettledPromise;
+  }
+
   public setView(view: DeckMapView, zoom?: number): void {
     const preset = VIEW_PRESETS[view];
     if (!preset) return;
@@ -5877,11 +6218,16 @@ export class DeckGLMap {
     this.pendingCenter = { lat: preset.latitude, lon: preset.longitude };
 
     if (this.maplibreMap) {
+      const viewportMovementGeneration = this.markViewportMoving({
+        lat: preset.latitude,
+        lon: preset.longitude,
+        zoom: this.state.zoom,
+      }, 1_300);
       this.maplibreMap.flyTo({
         center: [preset.longitude, preset.latitude],
         zoom: this.state.zoom,
         duration: 1000,
-      });
+      }, { [VIEWPORT_MOVEMENT_EVENT_KEY]: viewportMovementGeneration });
     }
 
     const viewSelect = this.container.querySelector('.view-select') as HTMLSelectElement;
@@ -5898,13 +6244,24 @@ export class DeckGLMap {
   }
 
   public setCenter(lat: number, lon: number, zoom?: number): void {
+    // Publish the requested destination immediately, matching setView(). This
+    // keeps URL/context reads truthful even if flyTo is interrupted or its
+    // moveend arrives after a programmatic caller's bounded settlement wait.
+    this.pendingCenter = { lat, lon };
+    if (zoom != null) this.state.zoom = zoom;
     if (this.maplibreMap) {
+      const viewportMovementGeneration = this.markViewportMoving({
+        lat,
+        lon,
+        zoom: zoom ?? this.maplibreMap.getZoom(),
+      }, 800);
       this.maplibreMap.flyTo({
         center: [lon, lat],
         ...(zoom != null && { zoom }),
         duration: 500,
-      });
+      }, { [VIEWPORT_MOVEMENT_EVENT_KEY]: viewportMovementGeneration });
     }
+    this.onStateChange?.(this.getState());
   }
 
   public fitCountry(code: string): void {
@@ -5946,9 +6303,16 @@ export class DeckGLMap {
   }
 
   public setLayers(layers: MapLayers): void {
+    // #6045 — strip locked premium layers for settled free users before
+    // checkbox force-sync (prevents checked+disabled stuck state from any
+    // bulk path: mission presets, layers:all, URL, cloud prefs).
+    let next = layers;
+    if (isProTierResolved() && !hasPremiumAccess(getAuthState())) {
+      next = sanitizeLockedLayers(layers, false);
+    }
     const prevRadar = this.state.layers.weather;
     const prevCyber = this.state.layers.cyberThreats;
-    this.state.layers = normalizeExclusiveChoropleths(layers, this.state.layers);
+    this.state.layers = normalizeExclusiveChoropleths(next, this.state.layers);
     if (!this.state.layers.military) this.clearFlightTrails();
     this.manageAircraftTimer(this.state.layers.flights);
     if (this.state.layers.weather && !prevRadar) this.startWeatherRadar();
@@ -6221,7 +6585,10 @@ export class DeckGLMap {
       this.tradeAnimationTime = (this.tradeAnimationTime + delta * TRADE_ANIMATION_SPEED) % TRADE_ANIMATION_CYCLE;
       this.tradeAnimationFrame = requestAnimationFrame(animate);
       this.tradeAnimationFrameCount++;
-      if (this.tradeAnimationFrameCount % 2 === 0) this.render();
+      // Skip this decorative rebuild when input is queued so the pending
+      // interaction handler runs sooner (#5042 U2). Frame-predictive and
+      // discrete-only; graceful no-op where isInputPending is unsupported.
+      if (shouldRenderTradeAnimationFrame(this.tradeAnimationFrameCount, isInputPending)) this.render();
     };
     this.tradeAnimationFrame = requestAnimationFrame(animate);
   }
@@ -6398,6 +6765,38 @@ export class DeckGLMap {
       lineWidthUnits: 'pixels' as const,
       pickable: false,
     });
+  }
+
+  private createChinaCorridorSelectionLayers(
+    overlay: ChinaCorridorOverlayProjection,
+  ): [PolygonLayer, ScatterplotLayer] {
+    return [
+      new PolygonLayer({
+        id: `china-corridor-boundary-${overlay.id}`,
+        data: [{ polygon: overlay.polygon }],
+        getPolygon: (item: { polygon: [number, number][] }) => item.polygon,
+        filled: true,
+        stroked: true,
+        getFillColor: [40, 165, 220, 35],
+        getLineColor: [40, 190, 240, 230],
+        getLineWidth: 2,
+        lineWidthUnits: 'pixels' as const,
+        pickable: false,
+      }),
+      new ScatterplotLayer({
+        id: `china-corridor-nodes-${overlay.id}`,
+        data: overlay.nodes,
+        getPosition: (item: { position: [number, number] }) => item.position,
+        getFillColor: [255, 190, 70, 220],
+        getLineColor: [20, 30, 40, 230],
+        getRadius: 5,
+        radiusUnits: 'pixels' as const,
+        lineWidthUnits: 'pixels' as const,
+        getLineWidth: 1,
+        stroked: true,
+        pickable: false,
+      }),
+    ];
   }
 
   // Data setters - all use render() for debouncing
@@ -6719,6 +7118,19 @@ export class DeckGLMap {
     if (this.storedChokepointData) this.refreshTradeRouteStatus(this.storedChokepointData);
   }
 
+  public setChinaCorridorSelection(corridor: ChinaCorridorControlTower | null): void {
+    const overlay = corridor ? projectChinaCorridorOverlay(corridor) : null;
+    this.selectedChinaCorridorOverlay = overlay;
+    this.render();
+    if (!overlay || !this.maplibreMap) return;
+    const [minLon, minLat, maxLon, maxLat] = overlay.bounds;
+    this.maplibreMap.fitBounds([[minLon, minLat], [maxLon, maxLat]], {
+      padding: 48,
+      duration: 700,
+      maxZoom: 6,
+    });
+  }
+
   private refreshTradeRouteStatus(data: GetChokepointStatusResponse): void {
     const scoreMap = new Map(data.chokepoints.map(cp => [cp.id, cp.disruptionScore ?? 0]));
     const initialSegments = resolveTradeRouteSegments();
@@ -6972,7 +7384,7 @@ export class DeckGLMap {
   }
 
   public initEscalationGetters(): void {
-    setCIIGetter((code) => getCachedCountryScoreValue(code) ?? getCountryScore(code));
+    setCIIGetter(getCachedCountryScoreValue);
     setGeoAlertGetter(getAlertsNearLocation);
   }
 
@@ -7052,6 +7464,10 @@ export class DeckGLMap {
 
   // Enable layer programmatically
   public enableLayer(layer: keyof MapLayers): void {
+    // Defense in depth for CMD+K / agent / deep-link paths: locked premium
+    // layers stay off for free users (#6045). search-manager also gates
+    // before calling here; this catches any remaining enableLayer callers.
+    if (!isLayerEntitled(layer, hasPremiumAccess(getAuthState()))) return;
     if (!this.state.layers[layer]) {
       if (layer === 'resilienceScore' && this.state.layers.ciiChoropleth) {
         this.state.layers.ciiChoropleth = false;
@@ -7084,6 +7500,7 @@ export class DeckGLMap {
     const prevRadar = this.state.layers.weather;
     const prevCyber = this.state.layers.cyberThreats;
     const nextEnabled = !this.state.layers[layer];
+    if (!isLayerToggleAllowed(layer, this.state.layers[layer], hasPremiumAccess(getAuthState()))) return;
     if (nextEnabled && layer === 'resilienceScore' && this.state.layers.ciiChoropleth) {
       this.state.layers.ciiChoropleth = false;
       const ciiToggle = this.container.querySelector(`.layer-toggle[data-layer="ciiChoropleth"] input`) as HTMLInputElement | null;
@@ -7123,6 +7540,27 @@ export class DeckGLMap {
     if (!this.maplibreMap) return null;
     const point = this.maplibreMap.project([lon, lat]);
     return { x: point.x, y: point.y };
+  }
+
+  // Pan to a chokepoint/waterway and open its popup (chokepoint deep-link target).
+  // Unlike the trigger* methods below, this pans first so the waterway lands at
+  // the container centre — which is where the popup is anchored.
+  //
+  // MapContainer can replay a queued chokepoint deep-link during the deferred
+  // renderer window — after `new DeckGLMap()` but before initMapLibre() has
+  // constructed maplibreMap, when setCenter() silently no-ops. Defer the whole
+  // pan+popup until the renderer is ready instead of dropping the pan.
+  public openChokepoint(id: string): void {
+    const waterway = STRATEGIC_WATERWAYS.find(w => w.id === id || w.chokepointId === id);
+    if (!waterway) return;
+    const reveal = () => {
+      if (this.destroyed || !this.maplibreMap) return;
+      this.setCenter(waterway.lat, waterway.lon, 5);
+      const { x, y } = this.getContainerCenter();
+      this.popup.show({ type: 'waterway', data: waterway, x, y });
+    };
+    if (this.maplibreMap) reveal();
+    else void this.whenReady().then(reveal).catch(() => {});
   }
 
   // Trigger click methods - show popup at item location without moving the map
@@ -7312,6 +7750,11 @@ export class DeckGLMap {
         if (this.maplibreMap.getSource('country-boundaries')) return;
         this.countriesGeoJsonData = geojson;
         this.conflictZoneGeoJson = null;
+        this.conflictZoneBounded = null;
+        this.conflictZoneContentKey = null;
+        this.countriesBounded = null;
+        this.culledCountriesGeoJson = null;
+        this.culledCountriesContentKey = '';
         this.maplibreMap.addSource('country-boundaries', {
           type: 'geojson',
           data: geojson,
@@ -7406,11 +7849,14 @@ export class DeckGLMap {
       map.setFilter('country-hover-border', noMatch);
     };
 
-    map.on('mousemove', (e) => {
+    // rAF-throttle the per-mousemove feature query (#5042 U3). The canvas is the
+    // dominant input-delay surface and queryRenderedFeatures is synchronous, so
+    // coalesce to at most one query per frame; the latest pointer position wins.
+    const runHoverQuery = (point: maplibregl.Point) => {
       if (!this.onCountryClick) return;
       try {
         if (!map.getLayer('country-interactive')) return;
-        const features = map.queryRenderedFeatures(e.point, { layers: ['country-interactive'] });
+        const features = map.queryRenderedFeatures(point, { layers: ['country-interactive'] });
         const props = features?.[0]?.properties;
         const iso2 = props?.['ISO3166-1-Alpha-2'] as string | undefined;
         const name = props?.['name'] as string | undefined;
@@ -7428,9 +7874,25 @@ export class DeckGLMap {
           clearHover();
         }
       } catch { /* style not done loading during theme switch */ }
+    };
+    const hoverQueryThrottle = createCountryHoverQueryController<maplibregl.Point>(
+      rafSchedule,
+      runHoverQuery,
+    );
+    this.hoverQueryThrottle = hoverQueryThrottle;
+
+    map.on('mousemove', (e) => {
+      if (!this.onCountryClick) {
+        hoverQueryThrottle.cancel();
+        return;
+      }
+      hoverQueryThrottle.queue(e.point);
     });
 
     map.on('mouseout', () => {
+      // Cancel a queued query so a deferred rAF cannot re-highlight a country the
+      // pointer has already left (R8); clearHover stays immediate.
+      hoverQueryThrottle.cancel();
       if (hoveredIso2) {
         hoveredIso2 = null;
         try { clearHover(); } catch { /* style not done loading */ }
@@ -7439,6 +7901,7 @@ export class DeckGLMap {
   }
 
   private countryPulseRaf: number | null = null;
+  private hoverQueryThrottle: CountryHoverQueryController<maplibregl.Point> | null = null;
 
   private getHighlightRestOpacity(): { fill: number; border: number } {
     const theme = isLightMapTheme(getMapTheme(getMapProvider())) ? 'light' : 'dark';
@@ -7613,6 +8076,7 @@ export class DeckGLMap {
 
   public destroy(): void {
     this.destroyed = true;
+    this.settleViewportMovement(false);
     this.stopTradeAnimation();
     this.activeFlightTrails.clear();
     this.clearTrailsBtn = null;
@@ -7628,6 +8092,8 @@ export class DeckGLMap {
     this.debouncedFetchBases.cancel();
     this.debouncedFetchAircraft.cancel();
     this.rafUpdateLayers.cancel();
+    this.hoverQueryThrottle?.cancel();
+    this.heavyGate.cancel();
 
     if (this.renderRafId !== null) {
       cancelAnimationFrame(this.renderRafId);

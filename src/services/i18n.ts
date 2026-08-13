@@ -2,6 +2,7 @@ import i18next from 'i18next';
 import LanguageDetector from 'i18next-browser-languagedetector';
 
 import { enqueueSentryCall } from '@/bootstrap/sentry-defer';
+import { readQueryLanguage, stripQueryLanguage } from '@/utils/i18n-url';
 
 // Keep only first-paint English strings in the entry chunk. The full English
 // dictionary is loaded through localeModules so it can split like other locales.
@@ -15,7 +16,7 @@ import enShellTranslation from '../locales/en.shell.json';
 // the moment they pick another language explicitly, that choice persists here.
 const EXPLICIT_LOCALE_KEY = 'wm-locale-explicit';
 
-const SUPPORTED_LANGUAGES = ['en', 'bg', 'cs', 'fr', 'de', 'el', 'es', 'hr', 'hu', 'it', 'pl', 'pt', 'nl', 'sv', 'ru', 'ar', 'zh', 'ja', 'ko', 'ro', 'tr', 'th', 'vi', 'hi'] as const;
+const SUPPORTED_LANGUAGES = ['en', 'bg', 'cs', 'fr', 'de', 'el', 'es', 'hr', 'hu', 'it', 'pl', 'pt', 'nl', 'sv', 'ru', 'uk', 'ar', 'fa', 'zh', 'zh-TW', 'ja', 'ko', 'ro', 'tr', 'th', 'vi', 'hi', 'sw'] as const;
 type SupportedLanguage = typeof SUPPORTED_LANGUAGES[number];
 type TranslationDictionary = Record<string, unknown>;
 
@@ -37,10 +38,19 @@ const localeModules = import.meta.glob<TranslationDictionary>(
   { import: 'default' },
 );
 
-const RTL_LANGUAGES = new Set(['ar']);
+const RTL_LANGUAGES = new Set(['ar', 'fa']);
+
+// Traditional-Chinese tags must be resolved before the region suffix is
+// stripped — zh-TW/zh-HK/zh-Hant would otherwise collapse to `zh` and serve the
+// Simplified dictionary to readers who asked for Traditional.
+const TRADITIONAL_CHINESE_TAGS = new Set(['zh-tw', 'zh-hk', 'zh-mo', 'zh-hant']);
 
 function normalizeLanguage(lng: string): SupportedLanguage {
-  const base = (lng || 'en').split('-')[0]?.toLowerCase() || 'en';
+  const tag = (lng || 'en').toLowerCase();
+  if (TRADITIONAL_CHINESE_TAGS.has(tag) || tag.startsWith('zh-hant')) {
+    return 'zh-TW';
+  }
+  const base = tag.split('-')[0] || 'en';
   if (SUPPORTED_LANGUAGE_SET.has(base as SupportedLanguage)) {
     return base as SupportedLanguage;
   }
@@ -49,7 +59,9 @@ function normalizeLanguage(lng: string): SupportedLanguage {
 
 function applyDocumentDirection(lang: string): void {
   const base = lang.split('-')[0] || lang;
-  document.documentElement.setAttribute('lang', base === 'zh' ? 'zh-CN' : base);
+  const isTraditionalChinese = normalizeLanguage(lang) === 'zh-TW';
+  const documentLang = isTraditionalChinese ? 'zh-TW' : base === 'zh' ? 'zh-CN' : base;
+  document.documentElement.setAttribute('lang', documentLang);
   if (RTL_LANGUAGES.has(base)) {
     document.documentElement.setAttribute('dir', 'rtl');
   } else {
@@ -156,12 +168,21 @@ export async function initI18n(): Promise<void> {
   // (`wm-locale-explicit`) is preserved untouched.
   try { localStorage.removeItem('i18nextLng'); } catch { /* private mode */ }
 
-  // Custom detector: reads ONLY the explicit-choice key. Returns undefined
-  // when unset so detection falls through to navigator. This replaces the
-  // default `localStorage` step (which would read i18next's auto-cache key)
-  // so a user whose browser is French always lands on French unless they've
-  // explicitly chosen otherwise via Settings → Language.
+  // Custom detectors:
+  // - wmQuery honors shareable application-language URLs such as
+  //   /dashboard?lang=fa. These remain base-canonical and are not advertised
+  //   as separately indexable hreflang documents.
+  // - wmExplicit reads ONLY the explicit-choice key. Returns undefined when
+  //   unset so detection falls through to navigator. This replaces the default
+  //   `localStorage` step (which would read i18next's auto-cache key) so a user
+  //   whose browser is French always lands on French unless they've explicitly
+  //   chosen otherwise via Settings → Language.
   const detector = new LanguageDetector();
+  detector.addDetector({
+    name: 'wmQuery',
+    lookup: () => readQueryLanguage(window.location.href),
+    cacheUserLanguage: () => { /* URL language is explicit per request, not persisted */ },
+  });
   detector.addDetector({
     name: 'wmExplicit',
     lookup: () => {
@@ -185,7 +206,7 @@ export async function initI18n(): Promise<void> {
         escapeValue: false, // not needed for these simple strings
       },
       detection: {
-        order: ['wmExplicit', 'navigator'],
+        order: ['wmQuery', 'wmExplicit', 'navigator'],
         caches: [], // never auto-write — only changeLanguage() persists
       },
     });
@@ -223,6 +244,15 @@ export async function changeLanguage(lng: string): Promise<void> {
   try { localStorage.setItem(EXPLICIT_LOCALE_KEY, normalized); } catch { /* private mode */ }
   await i18next.changeLanguage(normalized);
   applyDocumentDirection(normalized);
+  // Drop any `?lang=` from the URL before reloading. `wmQuery` is first in
+  // detection.order, so a stale query param would out-rank the explicit choice
+  // we just persisted and silently revert the language on this very reload.
+  try {
+    const stripped = stripQueryLanguage(window.location.href);
+    if (stripped !== window.location.href) {
+      window.history.replaceState(window.history.state, '', stripped);
+    }
+  } catch { /* history unavailable */ }
   window.location.reload(); // Simple reload to update all components for now
 }
 
@@ -238,7 +268,7 @@ export function isRTL(): boolean {
 
 export function getLocale(): string {
   const lang = getCurrentLanguage();
-  const map: Record<string, string> = { en: 'en-US', bg: 'bg-BG', cs: 'cs-CZ', el: 'el-GR', zh: 'zh-CN', pt: 'pt-BR', ja: 'ja-JP', ko: 'ko-KR', ro: 'ro-RO', tr: 'tr-TR', th: 'th-TH', vi: 'vi-VN', hi: 'hi-IN' };
+  const map: Record<string, string> = { en: 'en-US', bg: 'bg-BG', cs: 'cs-CZ', el: 'el-GR', fa: 'fa-IR', zh: 'zh-CN', pt: 'pt-BR', ja: 'ja-JP', ko: 'ko-KR', ro: 'ro-RO', tr: 'tr-TR', th: 'th-TH', vi: 'vi-VN', hi: 'hi-IN' };
   return map[lang] || lang;
 }
 
@@ -246,8 +276,10 @@ export const LANGUAGES = [
   { code: 'en', label: 'English', flag: '🇬🇧' },
   { code: 'bg', label: 'Български', flag: '🇧🇬' },
   { code: 'ar', label: 'العربية', flag: '🇸🇦' },
+  { code: 'fa', label: 'فارسی', flag: '🇮🇷' },
   { code: 'cs', label: 'Čeština', flag: '🇨🇿' },
-  { code: 'zh', label: '中文', flag: '🇨🇳' },
+  { code: 'zh', label: '简体中文', flag: '🇨🇳' },
+  { code: 'zh-TW', label: '繁體中文', flag: '🇹🇼' },
   { code: 'fr', label: 'Français', flag: '🇫🇷' },
   { code: 'de', label: 'Deutsch', flag: '🇩🇪' },
   { code: 'el', label: 'Ελληνικά', flag: '🇬🇷' },
@@ -260,6 +292,7 @@ export const LANGUAGES = [
   { code: 'nl', label: 'Nederlands', flag: '🇳🇱' },
   { code: 'sv', label: 'Svenska', flag: '🇸🇪' },
   { code: 'ru', label: 'Русский', flag: '🇷🇺' },
+  { code: 'uk', label: 'Українська', flag: '🇺🇦' },
   { code: 'ja', label: '日本語', flag: '🇯🇵' },
   { code: 'ko', label: '한국어', flag: '🇰🇷' },
   { code: 'ro', label: 'Română', flag: '🇷🇴' },
@@ -267,4 +300,5 @@ export const LANGUAGES = [
   { code: 'tr', label: 'Türkçe', flag: '🇹🇷' },
   { code: 'vi', label: 'Tiếng Việt', flag: '🇻🇳' },
   { code: 'hi', label: 'हिन्दी', flag: '🇮🇳' },
+  { code: 'sw', label: 'Kiswahili', flag: '🇹🇿' },
 ];

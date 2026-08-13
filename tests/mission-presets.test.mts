@@ -4,7 +4,7 @@ import { build } from 'esbuild';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { pathToFileURL } from 'node:url';
+import { pathToFileURL, fileURLToPath } from 'node:url';
 
 import type { MapLayers, PanelConfig } from '../src/types/index.ts';
 import {
@@ -339,6 +339,7 @@ async function loadEventHandlerManager(): Promise<EventHandlerManagerCtor> {
         url.searchParams.set('timeRange', state.timeRange);
         const layers = Object.keys(state.layers).filter((key) => state.layers[key]);
         url.searchParams.set('layers', layers.length ? layers.join(',') : 'none');
+        if (state.chokepoint) url.searchParams.set('chokepoint', state.chokepoint);
         return url.toString();
       }
       export function debounce(fn, delay) {
@@ -372,6 +373,12 @@ async function loadEventHandlerManager(): Promise<EventHandlerManagerCtor> {
       export function showToast(message) {
         globalThis.__missionToastMessages = globalThis.__missionToastMessages || [];
         globalThis.__missionToastMessages.push(message);
+      }
+    `],
+    ['@/utils/after-paint', `
+      export function scheduleAfterFirstPaint(task) {
+        globalThis.__missionAfterPaintTasks = globalThis.__missionAfterPaintTasks || [];
+        globalThis.__missionAfterPaintTasks.push(task);
       }
     `],
     ['@/utils/dom-utils', `
@@ -452,7 +459,8 @@ async function loadEventHandlerManager(): Promise<EventHandlerManagerCtor> {
       };
     `],
     ['@/services/i18n', 'export function t(key) { return key; }'],
-    ['@/services/widget-store', 'export function deleteWidget(){} export function getWidget(){ return null; } export function saveWidget(){} export function isProUser(){ return true; }'],
+    ['@/services/widget-store', 'export function deleteWidget(){} export function getWidget(){ return null; } export function saveWidget(){} export function isProUser(){ return globalThis.__missionIsProUser === true; } export function isProTierResolved(){ return globalThis.__missionIsProTierResolved === true; }'],
+    ['@/services/panel-gating', 'export const PanelGateReason = { NONE: "none", ANONYMOUS: "anonymous", FREE_TIER: "free_tier", PAYMENT_ON_HOLD: "payment_on_hold", RENEWAL_PENDING: "renewal_pending", RENEWAL_FAILED: "renewal_failed", LAPSED: "lapsed" }; export function hasPremiumAccess(){ return globalThis.__missionHasPremium === true; } export function resolveGateAction(){ return () => {}; }'],
     ['@/services/mcp-store', 'export function deleteMcpPanel(){} export function getMcpPanel(){ return null; } export function saveMcpPanel(){}'],
     ['@/services/runtime', 'export function isDesktopRuntime(){ return false; }'],
     ['@/services/tauri-bridge', 'export async function invokeTauri(){ return null; }'],
@@ -496,7 +504,7 @@ async function loadEventHandlerManager(): Promise<EventHandlerManagerCtor> {
   };
 
   const result = await build({
-    entryPoints: [new URL('../src/app/event-handlers.ts', import.meta.url).pathname],
+    entryPoints: [fileURLToPath(new URL('../src/app/event-handlers.ts', import.meta.url))],
     bundle: true,
     format: 'esm',
     platform: 'browser',
@@ -560,6 +568,21 @@ function resetMissionGlobals(): void {
   delete (globalThis as { __missionAisConfigured?: unknown }).__missionAisConfigured;
   delete (globalThis as { __missionFreshness?: unknown }).__missionFreshness;
   delete (globalThis as { __missionToastMessages?: unknown }).__missionToastMessages;
+  delete (globalThis as { __missionAfterPaintTasks?: unknown }).__missionAfterPaintTasks;
+  delete (globalThis as { __missionIsProUser?: unknown }).__missionIsProUser;
+  delete (globalThis as { __missionIsProTierResolved?: unknown }).__missionIsProTierResolved;
+  delete (globalThis as { __missionHasPremium?: unknown }).__missionHasPremium;
+}
+
+function setMissionAccess(options: { premium?: boolean; tierResolved?: boolean } = {}): void {
+  const access = globalThis as {
+    __missionIsProUser?: boolean;
+    __missionIsProTierResolved?: boolean;
+    __missionHasPremium?: boolean;
+  };
+  access.__missionIsProUser = options.premium ?? true;
+  access.__missionIsProTierResolved = options.tierResolved ?? true;
+  access.__missionHasPremium = options.premium ?? true;
 }
 
 beforeEach(() => {
@@ -572,6 +595,7 @@ beforeEach(() => {
   defineLocalStorage(new MemoryStorage());
   defineBrowserGlobals();
   resetMissionGlobals();
+  setMissionAccess();
 });
 
 afterEach(() => {
@@ -917,6 +941,7 @@ type MissionTestCallbacks = {
   syncDataFreshnessCalls: number;
   mountLiveNewsCalls: number;
   waitForAisCalls: number;
+  applyPanelSettingsCalls: number;
 };
 
 type MissionHarness = {
@@ -1004,7 +1029,12 @@ function makeMapSpy(options: { isGlobe?: boolean; isDeckGLActive?: boolean } = {
   };
 }
 
-function createMissionHarness(options: { mobile?: boolean; storage?: MemoryStorage; map?: ReturnType<typeof makeMapSpy> } = {}): MissionHarness {
+function createMissionHarness(options: {
+  mobile?: boolean;
+  storage?: MemoryStorage;
+  map?: ReturnType<typeof makeMapSpy>;
+  freeTierFallback?: boolean;
+} = {}): MissionHarness {
   const storage = options.storage ?? new MemoryStorage();
   defineLocalStorage(storage);
   const document = defineBrowserGlobals();
@@ -1020,6 +1050,7 @@ function createMissionHarness(options: { mobile?: boolean; storage?: MemoryStora
     syncDataFreshnessCalls: 0,
     mountLiveNewsCalls: 0,
     waitForAisCalls: 0,
+    applyPanelSettingsCalls: 0,
   };
   const unifiedSettings = {
     refreshes: 0,
@@ -1078,6 +1109,7 @@ function createMissionHarness(options: { mobile?: boolean; storage?: MemoryStora
     isIdle: false,
     initialLoadComplete: true,
     resolvedLocation: 'global',
+    activeChokepoint: null,
     initialUrlState: null,
     PANEL_ORDER_KEY: 'panel-order',
     PANEL_SPANS_KEY: 'panel-spans',
@@ -1091,17 +1123,35 @@ function createMissionHarness(options: { mobile?: boolean; storage?: MemoryStora
     loadDataForLayer: (layer: string) => callbacks.loadDataForLayer.push(layer),
     waitForAisData: () => { callbacks.waitForAisCalls += 1; },
     syncDataFreshnessWithLayers: () => { callbacks.syncDataFreshnessCalls += 1; },
-    ensureCorrectZones() {},
+    applyPanelSettings: () => { callbacks.applyPanelSettingsCalls += 1; },
     applySavedPanelOrder: (panelOrder?: string[]) => callbacks.appliedOrders.push([...(panelOrder ?? [])]),
-    refreshCiiAfterFocalPointsReady() {},
     stopLayerActivity: (layer: keyof MapLayers) => callbacks.stopLayerActivity.push(String(layer)),
     mountLiveNewsIfReady: () => { callbacks.mountLiveNewsCalls += 1; },
+    isFreeTierFallbackActive: () => options.freeTierFallback === true,
   });
 
   return { ctx, callbacks, manager: manager as MissionHarness['manager'], storage };
 }
 
 describe('mission preset shell integration', () => {
+  it('rechecks mission prompt eligibility before the idle auto-open fires', async () => {
+    const { manager } = createMissionHarness();
+    const opened: Array<{ anchor: unknown; mobile: unknown }> = [];
+
+    manager.setupMissionPresets();
+    manager.openMissionPresetPopover = (anchor: unknown, mobile: unknown) => {
+      opened.push({ anchor, mobile });
+    };
+
+    const tasks = (globalThis as { __missionAfterPaintTasks?: Array<() => void> }).__missionAfterPaintTasks ?? [];
+    assert.equal(tasks.length, 1, 'desktop startup should schedule one mission prompt idle task');
+
+    saveMissionPreset('supply-chain-risk');
+    tasks[0]!();
+
+    assert.deepEqual(opened, [], 'stored mission state should cancel the delayed auto-open');
+  });
+
   it('applies a preset through the real manager path and resets state, storage, layers, map view, and URL to defaults', async () => {
     const { ctx, callbacks, manager } = createMissionHarness();
     const baselineWorkspace = defaultWorkspacePanelKeys('full');
@@ -1121,6 +1171,10 @@ describe('mission preset shell integration', () => {
     assert.deepEqual(ctx.map.calls.setView.at(-1), { view: 'global', zoom: 2.3 });
     assert.equal(ctx.map.calls.setTimeRange.at(-1), '7d');
     assert.equal(callbacks.waitForAisCalls, 1, 'AIS layer enable should initialize the AIS stream path');
+    assert.ok(
+      callbacks.applyPanelSettingsCalls >= 1,
+      'a preset that flips panels must push them onto the live dashboard, not just persist them (#6379)',
+    );
     assert.ok(callbacks.loadDataForLayer.includes('tradeRoutes'), 'newly enabled non-AIS layers should load data');
     assert.ok(
       ((globalThis as { __missionAnalytics?: Array<{ name: string; args: unknown[] }> }).__missionAnalytics ?? [])
@@ -1162,6 +1216,40 @@ describe('mission preset shell integration', () => {
     assert.ok(callbacks.loadDataForLayer.includes('tradeRoutes'));
     assert.equal(callbacks.loadDataForLayer.includes('resilienceScore'), false);
     assert.equal(callbacks.stopLayerActivity.includes('resilienceScore'), false);
+  });
+
+  it('sanitizes locked mission layers only for settled free users or the bounded fallback', () => {
+    setMissionAccess({ premium: false, tierResolved: false });
+    const pending = createMissionHarness();
+    pending.manager.applyMissionPreset('supply-chain-risk');
+    assert.equal(pending.ctx.mapLayers.resilienceScore, true,
+      'pending auth must preserve a possible Pro user\'s layer state');
+    assert.equal(readJsonStorage<MapLayers>('worldmonitor-layers').resilienceScore, true);
+    assert.equal(pending.ctx.map.calls.setLayers.at(-1)?.resilienceScore, true);
+
+    setMissionAccess({ premium: false, tierResolved: true });
+    const settled = createMissionHarness();
+    settled.manager.applyMissionPreset('supply-chain-risk');
+    assert.equal(settled.ctx.mapLayers.resilienceScore, false,
+      'settled free users must not persist the locked layer');
+    assert.equal(readJsonStorage<MapLayers>('worldmonitor-layers').resilienceScore, false);
+    assert.equal(settled.ctx.map.calls.setLayers.at(-1)?.resilienceScore, false);
+
+    setMissionAccess({ premium: false, tierResolved: false });
+    const fallback = createMissionHarness({ freeTierFallback: true });
+    fallback.manager.applyMissionPreset('supply-chain-risk');
+    assert.equal(fallback.ctx.mapLayers.resilienceScore, false,
+      'the bounded fallback must heal stale locked state when auth never settles');
+    assert.equal(readJsonStorage<MapLayers>('worldmonitor-layers').resilienceScore, false);
+    assert.equal(fallback.ctx.map.calls.setLayers.at(-1)?.resilienceScore, false);
+
+    setMissionAccess({ premium: true, tierResolved: false });
+    const premium = createMissionHarness({ freeTierFallback: true });
+    premium.manager.applyMissionPreset('supply-chain-risk');
+    assert.equal(premium.ctx.mapLayers.resilienceScore, true,
+      'fallback must not strip a premium user\'s layer');
+    assert.equal(readJsonStorage<MapLayers>('worldmonitor-layers').resilienceScore, true);
+    assert.equal(premium.ctx.map.calls.setLayers.at(-1)?.resilienceScore, true);
   });
 
   it('filters AIS before persisting a mission preset when AIS is not configured', async () => {

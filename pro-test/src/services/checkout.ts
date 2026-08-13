@@ -26,13 +26,151 @@ import {
   buildCheckoutReturnUrl,
 } from './checkout-intent-url';
 import { createEntitlementWatchdog, type EntitlementWatchdog } from './entitlement-watchdog';
+import {
+  createDefaultCheckoutTransportDeps,
+  postCreateCheckout,
+} from './checkout-transport';
+import {
+  checkoutRetryAtMs,
+  checkoutRetryRemainingSeconds,
+  parseCheckoutRetryAfterSeconds,
+} from './checkout-rate-limit';
 import { DASHBOARD_CHECKOUT_SUCCESS_URL, DASHBOARD_CHECKOUT_RETURN_URL } from '../routes';
+import fallbackTiers from '../generated/tiers.json';
+import {
+  getContentAttributionForAnalytics,
+  withContentAttribution,
+} from '../../../shared/content-attribution';
 
 let checkoutInFlight = false;
 
 /**
- * Phase machine for the checkout flow. Only `creating_checkout` drives
- * UI lock state. `awaiting_auth` is intentionally not exposed — while
+ * Funnel events via the raw Umami tracker (#4931). The tracker script is
+ * `async` and typically loads AFTER the mount-time auto-resume runs, so a
+ * fire-and-forget call would silently drop the only signed-in resume event
+ * (#4934 round-4 F3). Events queue until window.umami exists and flush via
+ * a short poll (500ms × 60 ≈ 30s, then give up — blocked tracker).
+ * Analytics must never break checkout, hence the try/catch everywhere.
+ */
+const FUNNEL_QUEUE_LIMIT = 20;
+const FUNNEL_FLUSH_INTERVAL_MS = 500;
+const FUNNEL_FLUSH_MAX_ATTEMPTS = 60;
+const pendingFunnelEvents: Array<{ event: string; data?: Record<string, unknown> }> = [];
+let funnelFlushTimer: number | null = null;
+
+/**
+ * Same-origin handoff for checkout-start events that would otherwise die
+ * with the page (#4934 round-5): the fast signed-in/resume path continues
+ * straight into doCheckout's top-level redirect to Dodo, unloading the
+ * page before the flush poll ever runs. Queued checkout-start events are
+ * mirrored into sessionStorage (per-tab, survives the Dodo round-trip)
+ * and the dashboard replays them on the return landing — see
+ * replayPendingProFunnelEvents in src/services/analytics.ts, which
+ * re-validates every field against closed vocabularies before tracking.
+ * Cleared here the moment a local flush delivers, so no double-replay.
+ */
+const PRO_FUNNEL_PENDING_KEY = 'wm-pro-funnel-pending';
+const PRO_FUNNEL_PERSIST_LIMIT = 10;
+
+function persistFunnelEventForReplay(event: string, data?: Record<string, unknown>): void {
+  if (event !== 'checkout-start') return;
+  try {
+    const raw = window.sessionStorage.getItem(PRO_FUNNEL_PENDING_KEY);
+    const parsed: unknown = raw ? JSON.parse(raw) : [];
+    const items = Array.isArray(parsed) ? parsed : [];
+    items.push({ event, data });
+    while (items.length > PRO_FUNNEL_PERSIST_LIMIT) items.shift();
+    window.sessionStorage.setItem(PRO_FUNNEL_PENDING_KEY, JSON.stringify(items));
+  } catch {
+    /* storage unavailable — replay just won't be possible */
+  }
+}
+
+function clearPersistedFunnelEvents(): void {
+  try {
+    window.sessionStorage.removeItem(PRO_FUNNEL_PENDING_KEY);
+  } catch {
+    /* no-op */
+  }
+}
+
+function getUmami(): { track: (event: string, data?: Record<string, unknown>) => void } | undefined {
+  try {
+    return (window as Window & {
+      umami?: { track: (event: string, data?: Record<string, unknown>) => void };
+    }).umami;
+  } catch {
+    return undefined;
+  }
+}
+
+function flushPendingFunnelEvents(): boolean {
+  const umami = getUmami();
+  if (!umami) return false;
+  for (const item of pendingFunnelEvents.splice(0, pendingFunnelEvents.length)) {
+    try { umami.track(item.event, item.data); } catch { /* tracker threw — drop */ }
+  }
+  // Everything queued has now reached the tracker — drop the sessionStorage
+  // mirror so the dashboard return doesn't replay a delivered event.
+  clearPersistedFunnelEvents();
+  return true;
+}
+
+function trackFunnelEvent(event: string, data?: Record<string, unknown>): void {
+  const enrichedData = withContentAttribution(data, getContentAttributionForAnalytics());
+  try {
+    const umami = getUmami();
+    if (umami) {
+      umami.track(event, enrichedData);
+      return;
+    }
+    if (pendingFunnelEvents.length >= FUNNEL_QUEUE_LIMIT) pendingFunnelEvents.shift();
+    pendingFunnelEvents.push({ event, data: enrichedData });
+    persistFunnelEventForReplay(event, enrichedData);
+    if (funnelFlushTimer === null) {
+      let attempts = 0;
+      funnelFlushTimer = window.setInterval(() => {
+        attempts += 1;
+        const flushed = flushPendingFunnelEvents();
+        if ((flushed || attempts >= FUNNEL_FLUSH_MAX_ATTEMPTS) && funnelFlushTimer !== null) {
+          window.clearInterval(funnelFlushTimer);
+          funnelFlushTimer = null;
+        }
+      }, FUNNEL_FLUSH_INTERVAL_MS);
+    }
+  } catch {
+    /* no-op — analytics can never break checkout */
+  }
+}
+
+/** Record the first /pro pageview reached through a content handoff. */
+export function trackContentHandoff(): void {
+  if (!getContentAttributionForAnalytics()) return;
+  trackFunnelEvent('content-handoff');
+}
+
+/**
+ * Closed product-id vocabulary for analytics (#4934 round-4 F2): the
+ * resume path replays wm_checkout_product straight from the URL, so a
+ * crafted value must not inject unbounded cardinality into Umami. Unknown
+ * ids collapse to 'unknown'; checkout itself still receives the raw id
+ * (backend validates). tiers.json is generated from the catalog, so the
+ * allowlist is exactly the purchasable set for this build.
+ */
+const KNOWN_PRODUCT_IDS: ReadonlySet<string> = new Set(
+  (fallbackTiers as Array<{ monthlyProductId?: string; annualProductId?: string }>)
+    .flatMap((tier) => [tier.monthlyProductId, tier.annualProductId])
+    .filter((id): id is string => typeof id === 'string' && id.length > 0),
+);
+
+function bucketProductIdForAnalytics(productId: string): string {
+  return KNOWN_PRODUCT_IDS.has(productId) ? productId : 'unknown';
+}
+
+/**
+ * Phase machine for the checkout flow. `creating_checkout` drives the clicked
+ * CTA spinner; `rate_limited` disables every paid CTA until Retry-After
+ * expires. `awaiting_auth` is intentionally not exposed — while
  * the Clerk modal is open the pricing section is covered by the modal
  * backdrop, so a service-level UI signal for that window adds no user-
  * visible value and creates lifecycle-recovery problems (watchdogs,
@@ -44,13 +182,17 @@ let checkoutInFlight = false;
  *   creating_checkout:  post-auth, inside doCheckout's try/finally;
  *                       the clicked tier's CTA shows spinner, siblings
  *                       stay clickable (any click simply updates intent)
+ *   rate_limited:       provider cooldown; every paid CTA stays disabled
+ *                       until retryAtMs and no checkout request is sent
  */
 export type CheckoutPhase =
   | { kind: 'idle' }
-  | { kind: 'creating_checkout'; productId: string };
+  | { kind: 'creating_checkout'; productId: string }
+  | { kind: 'rate_limited'; retryAtMs: number };
 
 let _phase: CheckoutPhase = { kind: 'idle' };
 const phaseSubscribers = new Set<(phase: CheckoutPhase) => void>();
+let checkoutRateLimitTimer: number | null = null;
 
 function setPhase(phase: CheckoutPhase): void {
   _phase = phase;
@@ -63,6 +205,26 @@ export function subscribeCheckoutPhase(cb: (phase: CheckoutPhase) => void): () =
   phaseSubscribers.add(cb);
   cb(_phase);
   return () => { phaseSubscribers.delete(cb); };
+}
+
+function currentCheckoutRateLimitSeconds(): number {
+  if (_phase.kind !== 'rate_limited') return 0;
+  return checkoutRetryRemainingSeconds(Date.now(), _phase.retryAtMs);
+}
+
+function activateCheckoutRateLimit(retryAfterHeader: string | null): number {
+  const retryAfterSeconds = parseCheckoutRetryAfterSeconds(retryAfterHeader);
+  const retryAtMs = checkoutRetryAtMs(Date.now(), retryAfterSeconds);
+  if (checkoutRateLimitTimer) window.clearTimeout(checkoutRateLimitTimer);
+  setPhase({ kind: 'rate_limited', retryAtMs });
+  checkoutRateLimitTimer = window.setTimeout(() => {
+    checkoutRateLimitTimer = null;
+    if (_phase.kind === 'rate_limited' && currentCheckoutRateLimitSeconds() === 0) {
+      setPhase({ kind: 'idle' });
+    }
+  }, retryAfterSeconds * 1_000);
+  showCheckoutRateLimitToast(retryAfterSeconds);
+  return retryAfterSeconds;
 }
 
 /**
@@ -261,12 +423,32 @@ export function initOverlay(onSuccess?: () => void): void {
   });
 }
 
+// Synchronous whole-start re-entrancy guard (#4934 round-4 F4):
+// `checkoutInFlight` is only set inside doCheckout, AFTER the awaited
+// ensureClerk() — rapid double-clicks both pass the entry check and
+// double-fire checkout-start (checkout itself stays single: doCheckout
+// re-checks the flag). This flag is set before any await and cleared
+// when startCheckout settles.
+let startCheckoutEntryInFlight = false;
+
 export async function startCheckout(
   productId: string,
   options?: { referralCode?: string; discountCode?: string; bypassPendingGuard?: boolean },
 ): Promise<boolean> {
   if (checkoutInFlight) return false;
+  if (startCheckoutEntryInFlight) return false;
+  startCheckoutEntryInFlight = true;
+  try {
+    return await startCheckoutInner(productId, options);
+  } finally {
+    startCheckoutEntryInFlight = false;
+  }
+}
 
+async function startCheckoutInner(
+  productId: string,
+  options?: { referralCode?: string; discountCode?: string; bypassPendingGuard?: boolean },
+): Promise<boolean> {
   let c: LoadedClerk;
   try {
     c = await ensureClerk();
@@ -275,6 +457,14 @@ export async function startCheckout(
     Sentry.captureException(err, { tags: { surface: 'pro-marketing', action: 'load-clerk' } });
     return false;
   }
+
+  // Funnel (#4931): every /pro pricing CTA routes through here. authed:false
+  // marks intent clicks that detour through the Clerk sign-in modal first.
+  trackFunnelEvent('checkout-start', {
+    productId: bucketProductIdForAnalytics(productId),
+    surface: 'pro-page',
+    authed: Boolean(c.user),
+  });
 
   if (!c.user) {
     // Intent travels via afterSignInUrl / afterSignUpUrl — bound to
@@ -314,6 +504,10 @@ export async function tryResumeCheckoutFromUrl(): Promise<boolean> {
   }
   if (!c.user) return false;
   const { productId, referralCode, discountCode } = intent;
+  // Funnel (#4931): post-sign-in auto-resume — the pre-auth click already
+  // fired checkout-start{authed:false}; this marks the resumed attempt.
+  // productId is URL-derived here — bucketed for analytics (round-4 F2).
+  trackFunnelEvent('checkout-start', { productId: bucketProductIdForAnalytics(productId), surface: 'pro-resume', authed: true });
   return doCheckout(productId, { referralCode, discountCode });
 }
 
@@ -321,6 +515,12 @@ async function doCheckout(
   productId: string,
   options: { referralCode?: string; discountCode?: string; bypassPendingGuard?: boolean },
 ): Promise<boolean> {
+  const cooldownSeconds = currentCheckoutRateLimitSeconds();
+  if (cooldownSeconds > 0) {
+    showCheckoutRateLimitToast(cooldownSeconds);
+    return false;
+  }
+  if (_phase.kind === 'rate_limited') setPhase({ kind: 'idle' });
   if (checkoutInFlight) return false;
   checkoutInFlight = true;
   // Phase transitions to creating_checkout ONLY here, not in
@@ -354,13 +554,13 @@ async function doCheckout(
       return false;
     }
 
-    const resp = await fetch(`${API_BASE}/create-checkout`, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${token}`,
-      },
-      body: JSON.stringify({
+    // Transient CF/origin 502s on this POST are retried once with an
+    // Idempotency-Key (server dedupes replays — api/_idempotency.ts).
+    // WORLDMONITOR-Q4: without this, every transient was a lost checkout.
+    const resp = await postCreateCheckout(createDefaultCheckoutTransportDeps(), {
+      url: `${API_BASE}/create-checkout`,
+      token,
+      payload: {
         productId,
         // #4449 review: use the GUARDED return contract, not the bare
         // `?wm_checkout=success` marker. With hosted redirect now the primary
@@ -374,14 +574,22 @@ async function doCheckout(
         // #4438: only set when the user confirmed "start a new checkout anyway"
         // from the pending-payment dialog. Skips the backend pending guard.
         ...(options.bypassPendingGuard ? { bypassPendingGuard: true } : {}),
-      }),
-      signal: AbortSignal.timeout(15_000),
+      },
     });
 
     if (!resp.ok) {
       const err = await resp.json().catch(() => ({}));
       console.error('[checkout] Edge error:', resp.status, err);
-      if (resp.status === 409 && err?.error === ACTIVE_SUBSCRIPTION_EXISTS) {
+      if (resp.status === 429) {
+        const retryAfterSeconds = activateCheckoutRateLimit(
+          resp.headers.get('Retry-After'),
+        );
+        Sentry.captureMessage('Checkout temporarily rate limited', {
+          level: 'info',
+          tags: { surface: 'pro-marketing', code: 'rate_limited' },
+          extra: { retryAfterSeconds },
+        });
+      } else if (resp.status === 409 && err?.error === ACTIVE_SUBSCRIPTION_EXISTS) {
         // Confirm with the user before taking them to the portal.
         // Uses the whitelisted plan name ONLY — raw server message is
         // logged to Sentry above but never rendered. Dialog is inline
@@ -396,6 +604,9 @@ async function doCheckout(
         const planKey = err?.subscription?.planKey;
         showProDuplicateSubscriptionDialog({
           planDisplayName: resolveProPlanDisplayName(planKey),
+          // Picks the guided cancel-then-rebuy copy for the Pro → Pro Business
+          // pairing; every other pairing keeps the portal line.
+          targetProductId: productId,
           onConfirm: async () => {
             // Pre-open the tab SYNCHRONOUSLY inside the click handler
             // BEFORE any await so the popup blocker treats it as a
@@ -473,7 +684,7 @@ async function doCheckout(
   } finally {
     checkoutInFlight = false;
     unmountCheckoutInterstitial();
-    setPhase({ kind: 'idle' });
+    if (_phase.kind === 'creating_checkout') setPhase({ kind: 'idle' });
   }
 }
 
@@ -585,6 +796,37 @@ function showCheckoutLoadingToast(): void {
   setTimeout(() => toast.remove(), 5_000);
 }
 
+function showCheckoutRateLimitToast(retryAfterSeconds: number): void {
+  const id = 'wm-checkout-rate-limit-toast';
+  document.getElementById(id)?.remove();
+  const toast = document.createElement('div');
+  toast.id = id;
+  toast.setAttribute('role', 'alert');
+  Object.assign(toast.style, {
+    position: 'fixed',
+    top: '20px',
+    left: '50%',
+    transform: 'translateX(-50%)',
+    zIndex: '99995',
+    background: 'rgba(127, 29, 29, 0.97)',
+    color: '#fff',
+    padding: '10px 18px',
+    borderRadius: '6px',
+    border: '1px solid rgba(248, 113, 113, 0.55)',
+    fontSize: '13px',
+    fontFamily: "'SF Mono', Monaco, 'Cascadia Code', 'Fira Code', monospace",
+    boxShadow: '0 4px 16px rgba(0,0,0,0.4)',
+  });
+  toast.textContent = `Checkout is temporarily rate limited. Try again in ${retryAfterSeconds} ${
+    retryAfterSeconds === 1 ? 'second' : 'seconds'
+  }.`;
+  document.body.appendChild(toast);
+  window.setTimeout(
+    () => toast.remove(),
+    Math.min(retryAfterSeconds * 1_000, 10_000),
+  );
+}
+
 async function getAuthToken(): Promise<string | null> {
   const c = await ensureClerk().catch(() => null);
   if (!c) return null;
@@ -663,6 +905,8 @@ async function openBillingPortal(token: string, preopened?: Window | null): Prom
 const PRO_PLAN_DISPLAY_NAMES: Readonly<Record<string, string>> = {
   pro_monthly: 'Pro Monthly',
   pro_annual: 'Pro Annual',
+  pro_business_monthly: 'Pro Business Monthly',
+  pro_business_annual: 'Pro Business Annual',
   api_starter: 'API Starter',
   api_business: 'API Business',
 };
@@ -672,10 +916,36 @@ function resolveProPlanDisplayName(planKey: unknown): string {
   return PRO_PLAN_DISPLAY_NAMES[planKey] ?? 'Pro';
 }
 
+/**
+ * Pro Business product ids, read from the same generated tier data as
+ * KNOWN_PRODUCT_IDS rather than hardcoded — the set is empty until the tier is
+ * published, which is also when a Pro Business checkout becomes reachable from
+ * /pro. Blocking a Pro subscriber's Pro Business checkout is the one 409 the
+ * billing portal cannot resolve (separate Dodo products, not an updatable
+ * collection), so it gets guided cancel-then-rebuy copy instead.
+ */
+const PRO_BUSINESS_PRODUCT_IDS: ReadonlySet<string> = new Set(
+  (fallbackTiers as Array<{ name?: string; monthlyProductId?: string; annualProductId?: string }>)
+    .filter((tier) => tier.name === 'Pro Business')
+    .flatMap((tier) => [tier.monthlyProductId, tier.annualProductId])
+    .filter((id): id is string => typeof id === 'string' && id.length > 0),
+);
+
 interface ProDuplicateDialogOptions {
   planDisplayName: string;
+  /** Product the blocked checkout was for — selects the copy variant. */
+  targetProductId?: string;
   onConfirm: () => void;
   onDismiss: () => void;
+}
+
+/** Mirrors src/services/checkout-duplicate-dialog.ts — keep the copy in sync. */
+function proDuplicateBodyHtml(options: ProDuplicateDialogOptions): string {
+  const plan = escapeHtml(options.planDisplayName);
+  if (options.targetProductId !== undefined && PRO_BUSINESS_PRODUCT_IDS.has(options.targetProductId)) {
+    return `Your account already has an active ${plan} subscription. Pro Business is a separate plan, so the upgrade takes two steps: cancel ${plan} in the billing portal, then start the Pro Business checkout again — you don't have to wait for your current term to end. Your ${plan} access continues until the term you've already paid for runs out, and Pro Business starts a new billing cycle as soon as you buy it. Need a hand? Email <a href="mailto:support@worldmonitor.app" style="color:#44ff88;">support@worldmonitor.app</a>.`;
+  }
+  return `Your account already has an active ${plan} subscription. Open the billing portal to manage it — you won't be charged twice.`;
 }
 
 const PRO_DUP_DIALOG_ID = 'wm-pro-duplicate-subscription-dialog';
@@ -715,7 +985,7 @@ function showProDuplicateSubscriptionDialog(options: ProDuplicateDialogOptions):
   card.innerHTML = `
     <h2 style="font-size:16px;font-weight:600;margin:0 0 10px 0;color:#fff;">Subscription already active</h2>
     <p style="font-size:13px;line-height:1.5;margin:0 0 18px 0;color:#c8c8c8;">
-      Your account already has an active ${escapeHtml(options.planDisplayName)} subscription. Open the billing portal to manage it — you won't be charged twice.
+      ${proDuplicateBodyHtml(options)}
     </p>
     <div style="display:flex;justify-content:flex-end;gap:10px;">
       <button id="${PRO_DUP_DIALOG_ID}-dismiss" type="button" style="background:transparent;color:#aaa;border:1px solid #2a2a2a;border-radius:4px;padding:8px 14px;font-size:12px;font-weight:600;cursor:pointer;font-family:inherit;">Dismiss</button>

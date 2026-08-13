@@ -1,6 +1,12 @@
 import { ConvexError, v } from "convex/values";
-import { internalQuery, mutation, query } from "./_generated/server";
-import { CURRENT_PREFS_SCHEMA_VERSION, MAX_PREFS_BLOB_SIZE } from "./constants";
+import { internalQuery, mutation, query, type MutationCtx } from "./_generated/server";
+import {
+  CURRENT_PREFS_SCHEMA_VERSION,
+  MAX_PREFS_BLOB_SIZE,
+  USER_PREFS_WRITE_RATE_LIMIT,
+  USER_PREFS_WRITE_RATE_WINDOW_MS,
+} from "./constants";
+import { ROLLING_DEPLOYMENT_PREFERENCE_KEYS } from "../shared/cloud-preferences-contract";
 
 export const getPreferencesByUserId = internalQuery({
   args: { userId: v.string(), variant: v.string() },
@@ -37,13 +43,109 @@ export const getPreferences = query({
  * exposed through `api/user-prefs.ts` (HTTP 409 with `actualSyncVersion`)
  * is unchanged — clients see the same response.
  *
- * `BLOB_TOO_LARGE` and `UNAUTHENTICATED` remain THROWS because they are
- * rare and we DO want them visible in Sentry as errors. CONFLICT is
- * dozens-per-day expected behavior, not an error.
+ * Expected write denials return instead of throwing so limiter accounting and
+ * duplicate-row cleanup persist in Convex. `UNAUTHENTICATED` remains a throw
+ * because it is auth drift / bad input rather than a metered write attempt.
  */
 export type SetPreferencesResult =
   | { ok: true; syncVersion: number }
-  | { ok: false; reason: "CONFLICT"; actualSyncVersion: number };
+  | { ok: false; reason: "CONFLICT"; actualSyncVersion: number }
+  | { ok: false; reason: "BLOB_TOO_LARGE"; size: number; max: number }
+  | { ok: false; reason: "RATE_LIMITED"; limit: number; reset: number };
+
+type UserPrefsWriteRateLimitResult =
+  | { ok: true }
+  | { ok: false; reason: "RATE_LIMITED"; limit: number; reset: number };
+
+const RATE_LIMIT_COUNTER_SCAN_LIMIT = USER_PREFS_WRITE_RATE_LIMIT + 1;
+const RATE_LIMIT_STALE_CLEANUP_LIMIT = 5;
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+/**
+ * Older clients replace the complete preference blob without fields added by
+ * a newer deployment. Preserve only these omission-safe fields from an
+ * existing row; explicit reset values such as "[]" and "1" remain authoritative.
+ */
+export function preserveOmittedRollingDeploymentFields(
+  existingData: unknown,
+  incomingData: unknown,
+): unknown {
+  if (!isRecord(existingData) || !isRecord(incomingData)) return incomingData;
+
+  let merged: Record<string, unknown> | null = null;
+  for (const key of ROLLING_DEPLOYMENT_PREFERENCE_KEYS) {
+    if (
+      !Object.prototype.hasOwnProperty.call(incomingData, key)
+      && typeof existingData[key] === "string"
+    ) {
+      merged ??= { ...incomingData };
+      merged[key] = existingData[key];
+    }
+  }
+  return merged ?? incomingData;
+}
+
+async function checkUserPrefsWriteRateLimit(
+  ctx: MutationCtx,
+  userId: string,
+): Promise<UserPrefsWriteRateLimitResult> {
+  const now = Date.now();
+  const windowStart = Math.floor(now / USER_PREFS_WRITE_RATE_WINDOW_MS) * USER_PREFS_WRITE_RATE_WINDOW_MS;
+  const reset = windowStart + USER_PREFS_WRITE_RATE_WINDOW_MS;
+  const currentRows = await ctx.db
+    .query("userPreferenceWriteRateLimits")
+    .withIndex("by_user_window", (q) =>
+      q.eq("userId", userId).eq("windowStart", windowStart),
+    )
+    .take(RATE_LIMIT_COUNTER_SCAN_LIMIT);
+  const count = currentRows.reduce((sum, row) => sum + row.count, 0);
+  const retained = currentRows[0] ?? null;
+
+  for (const row of currentRows.slice(1)) {
+    await ctx.db.delete(row._id);
+  }
+
+  if (count >= USER_PREFS_WRITE_RATE_LIMIT) {
+    if (retained && retained.count !== count) {
+      await ctx.db.patch(retained._id, {
+        count,
+        updatedAt: now,
+      });
+    }
+    return {
+      ok: false,
+      reason: "RATE_LIMITED",
+      limit: USER_PREFS_WRITE_RATE_LIMIT,
+      reset,
+    };
+  }
+
+  if (retained) {
+    await ctx.db.patch(retained._id, {
+      count: count + 1,
+      updatedAt: now,
+    });
+  } else {
+    await ctx.db.insert("userPreferenceWriteRateLimits", {
+      userId,
+      windowStart,
+      count: 1,
+      updatedAt: now,
+    });
+  }
+
+  const staleRows = await ctx.db
+    .query("userPreferenceWriteRateLimits")
+    .withIndex("by_user_window", (q) => q.eq("userId", userId))
+    .take(RATE_LIMIT_STALE_CLEANUP_LIMIT);
+  for (const row of staleRows) {
+    if (row.windowStart !== windowStart) await ctx.db.delete(row._id);
+  }
+
+  return { ok: true };
+}
 
 export const setPreferences = mutation({
   args: {
@@ -54,22 +156,20 @@ export const setPreferences = mutation({
   },
   handler: async (ctx, args): Promise<SetPreferencesResult> => {
     const identity = await ctx.auth.getUserIdentity();
-    // BLOB_TOO_LARGE and UNAUTHENTICATED throw as structured ConvexErrors —
-    // they are rare error conditions we want surfaced in Sentry. Convex's
+    // UNAUTHENTICATED throws as a structured ConvexError because it is rare
+    // auth drift / bad input we want surfaced in Sentry. Convex's
     // wire format propagates `errorData` for object payloads so the edge
     // handler routes via `err.data.kind`. (PR #3466 fixed the original
     // string-data wire-strip bug.)
     if (!identity) throw new ConvexError({ kind: "UNAUTHENTICATED" });
     const userId = identity.subject;
 
-    const blobSize = JSON.stringify(args.data).length;
-    if (blobSize > MAX_PREFS_BLOB_SIZE) {
-      throw new ConvexError({
-        kind: "BLOB_TOO_LARGE",
-        size: blobSize,
-        max: MAX_PREFS_BLOB_SIZE,
-      });
-    }
+    // Run before the CAS read so stale expectedSyncVersion requests cannot
+    // bypass the authoritative direct-Convex backstop by intentionally
+    // returning CONFLICT forever. CONFLICT retries count as write attempts;
+    // the limit is sized for that worst-case retry profile.
+    const rateLimit = await checkUserPrefsWriteRateLimit(ctx, userId);
+    if (!rateLimit.ok) return rateLimit;
 
     const existing = await ctx.db
       .query("userPreferences")
@@ -77,6 +177,17 @@ export const setPreferences = mutation({
         q.eq("userId", userId).eq("variant", args.variant),
       )
       .unique();
+
+    const data = preserveOmittedRollingDeploymentFields(existing?.data, args.data);
+    const blobSize = JSON.stringify(data).length;
+    if (blobSize > MAX_PREFS_BLOB_SIZE) {
+      return {
+        ok: false,
+        reason: "BLOB_TOO_LARGE",
+        size: blobSize,
+        max: MAX_PREFS_BLOB_SIZE,
+      };
+    }
 
     if (existing && existing.syncVersion !== args.expectedSyncVersion) {
       // CAS-guard "no-op". Returns rather than throws — see SetPreferencesResult
@@ -94,7 +205,7 @@ export const setPreferences = mutation({
 
     if (existing) {
       await ctx.db.patch(existing._id, {
-        data: args.data,
+        data,
         schemaVersion,
         updatedAt: Date.now(),
         syncVersion: nextSyncVersion,
@@ -103,7 +214,7 @@ export const setPreferences = mutation({
       await ctx.db.insert("userPreferences", {
         userId,
         variant: args.variant,
-        data: args.data,
+        data,
         schemaVersion,
         updatedAt: Date.now(),
         syncVersion: nextSyncVersion,

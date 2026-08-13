@@ -17,9 +17,78 @@ import { jsonResponse } from './_json-response.js';
 // @ts-expect-error — JS module, no declaration file
 import { captureSilentError } from './_sentry-edge.js';
 // @ts-expect-error — JS module, no declaration file
-import { extractConvexErrorKind, readConvexErrorNumber } from './_convex-error.js';
+import { extractConvexErrorKind, isOpaqueConvexServerError, readConvexErrorNumber } from './_convex-error.js';
+import {
+  beginStandaloneIdempotency,
+  completeStandaloneIdempotency,
+  getIdempotencyKey,
+  peekStandaloneIdempotency,
+} from './_idempotency.js';
 import { ConvexHttpClient } from 'convex/browser';
 import { validateBearerToken } from '../server/auth-session';
+import { checkScopedRateLimit } from '../server/_shared/rate-limit';
+
+export const USER_PREFS_WRITE_RATE_SCOPE = 'user-prefs-write';
+// Keep in lockstep with convex/constants.ts; tests/user-prefs-rate-limit.test.mts
+// guards the duplicated Edge/Convex rate-limit contract from drifting.
+export const USER_PREFS_WRITE_RATE_LIMIT = 30;
+export const USER_PREFS_WRITE_RATE_WINDOW = '60 s';
+
+type SessionValidator = typeof validateBearerToken;
+type ScopedRateLimiter = typeof checkScopedRateLimit;
+
+interface UserPrefsConvexClient {
+  setAuth(token: string): void;
+  query(name: unknown, args: Record<string, unknown>): Promise<unknown>;
+  mutation(name: unknown, args: Record<string, unknown>): Promise<unknown>;
+}
+
+interface UserPrefsDeps {
+  validateBearerToken: SessionValidator;
+  checkScopedRateLimit: ScopedRateLimiter;
+  createConvexClient: (
+    convexUrl: string,
+    options: ConstructorParameters<typeof ConvexHttpClient>[1],
+  ) => UserPrefsConvexClient;
+}
+
+function createDefaultUserPrefsDeps(): UserPrefsDeps {
+  return {
+    validateBearerToken,
+    checkScopedRateLimit,
+    createConvexClient: (convexUrl, options) =>
+      new ConvexHttpClient(convexUrl, options) as UserPrefsConvexClient,
+  };
+}
+
+let userPrefsDeps: UserPrefsDeps = createDefaultUserPrefsDeps();
+
+export function __setUserPrefsDepsForTests(overrides: Partial<UserPrefsDeps> | null): void {
+  userPrefsDeps = overrides
+    ? { ...createDefaultUserPrefsDeps(), ...overrides }
+    : createDefaultUserPrefsDeps();
+}
+
+type SetPreferencesResult =
+  | { ok: true; syncVersion: number }
+  | { ok: false; reason: 'CONFLICT'; actualSyncVersion: number }
+  | { ok: false; reason: 'BLOB_TOO_LARGE'; size: number; max: number }
+  | { ok: false; reason: 'RATE_LIMITED'; limit: number; reset: number };
+
+function rateLimitHeaders(
+  cors: Record<string, string>,
+  limit: number,
+  reset: number,
+): Record<string, string> {
+  const retryAfter = Math.max(1, Math.ceil((reset - Date.now()) / 1000));
+  return {
+    ...cors,
+    'X-RateLimit-Limit': String(limit),
+    'X-RateLimit-Remaining': '0',
+    'X-RateLimit-Reset': String(reset),
+    'Retry-After': String(retryAfter),
+  };
+}
 
 export default async function handler(
   req: Request,
@@ -45,15 +114,78 @@ export default async function handler(
     return jsonResponse({ error: 'UNAUTHENTICATED' }, 401, cors);
   }
 
-  const session = await validateBearerToken(token);
+  const session = await userPrefsDeps.validateBearerToken(token);
   if (!session.valid || !session.userId) {
     return jsonResponse({ error: 'UNAUTHENTICATED' }, 401, cors);
+  }
+
+  const idempotencyKey = req.method === 'POST' ? getIdempotencyKey(req) : null;
+  if (idempotencyKey) {
+    const peek = await peekStandaloneIdempotency({
+      request: req,
+      pathname: '/api/user-prefs',
+      scope: `user:${session.userId}`,
+      idempotencyKey,
+      corsHeaders: cors,
+    });
+    if (peek.kind !== 'miss' && peek.kind !== 'disabled') {
+      return peek.response;
+    }
   }
 
   const convexUrl = process.env.CONVEX_URL;
   if (!convexUrl) {
     return jsonResponse({ error: 'Service unavailable' }, 503, cors);
   }
+
+  if (req.method === 'POST') {
+    const scoped = await userPrefsDeps.checkScopedRateLimit(
+      USER_PREFS_WRITE_RATE_SCOPE,
+      USER_PREFS_WRITE_RATE_LIMIT,
+      USER_PREFS_WRITE_RATE_WINDOW,
+      session.userId,
+    );
+    // Redis-degraded scoped limits intentionally fail open for prefs writes:
+    // the sync blob is low-stakes, while a limiter outage should not strand a
+    // legitimate user's local settings. checkScopedRateLimit logs Redis errors;
+    // this warning also surfaces missing-config fail-open windows.
+    if (scoped.degraded) {
+      console.warn('[user-prefs] POST write rate limit unavailable; failing open');
+    } else if (!scoped.allowed) {
+      const retryAfter = Math.max(1, Math.ceil((scoped.reset - Date.now()) / 1000));
+      console.warn('[user-prefs] POST write rate limit exceeded');
+      return jsonResponse(
+        { error: 'RATE_LIMITED' },
+        429,
+        {
+          ...cors,
+          'X-RateLimit-Limit': String(scoped.limit),
+          'X-RateLimit-Remaining': '0',
+          'X-RateLimit-Reset': String(scoped.reset),
+          'Retry-After': String(retryAfter),
+        },
+      );
+    }
+  }
+
+  const idempotency = idempotencyKey
+    ? await beginStandaloneIdempotency({
+      request: req,
+      pathname: '/api/user-prefs',
+      scope: `user:${session.userId}`,
+      idempotencyKey,
+      corsHeaders: cors,
+    })
+    : null;
+  if (
+    idempotency &&
+    idempotency.kind !== 'proceed' &&
+    idempotency.kind !== 'disabled'
+  ) {
+    return idempotency.response;
+  }
+  const finish = (response: Response): Promise<Response> =>
+    completeStandaloneIdempotency(idempotency, response);
 
   // Bound the Convex round-trip below Vercel's 25s edge wall-clock so a
   // stalled platform aborts cleanly into the SERVICE_UNAVAILABLE → 503 +
@@ -63,7 +195,7 @@ export default async function handler(
   // the JWKS verify above + response packaging below. Injected via the
   // public `fetch` constructor option (the `setFetchOptions` instance
   // method is marked `@internal` in convex's d.ts and not safe to depend on).
-  const client = new ConvexHttpClient(convexUrl, {
+  const client = userPrefsDeps.createConvexClient(convexUrl, {
     fetch: (input, init) =>
       fetch(input, { ...init, signal: init?.signal ?? AbortSignal.timeout(20_000) }),
   });
@@ -81,10 +213,17 @@ export default async function handler(
       const msg = err instanceof Error ? err.message : String(err);
       const kind = extractConvexErrorKind(err, msg);
       // UNAUTHENTICATED on this path means the Clerk token PASSED our edge's
-      // `validateBearerToken` but Convex still rejected it — i.e. genuine
-      // auth/audience/issuer drift between our Clerk JWKS validation and
-      // Convex's auth config (a Clerk JWKS rotation lag, an audience mismatch,
-      // a stale CLERK_JWT_ISSUER_DOMAIN env var). User-bad-token cases are
+      // `validateBearerToken` but Convex still rejected it. One feeder is now
+      // expected-by-design: a token our edge accepted only via the bounded
+      // clockTolerance (already past `exp` on our clock) can age past Convex's
+      // own leeway during the round trip. That is near-expiry traffic, not
+      // drift — skip the drift capture for it so the WORLDMONITOR-QK bucket
+      // keeps meaning what its comment says.
+      //
+      // Every other UNAUTHENTICATED here is genuine auth/audience/issuer
+      // drift between our Clerk JWKS validation and Convex's auth config (a
+      // Clerk JWKS rotation lag, an audience mismatch, a stale
+      // CLERK_JWT_ISSUER_DOMAIN env var); other user-bad-token cases are
       // caught earlier (the `validateBearerToken` 401 above) and never reach
       // this catch. Capture before returning 401 so the drift surfaces under
       // a stable Sentry bucket instead of silently 401'ing every request.
@@ -97,6 +236,12 @@ export default async function handler(
       // bucket). A genuine systemic drift incident would still surface
       // because volume would escalate and reopen the archived issue.
       if (kind === 'UNAUTHENTICATED') {
+        if (session.acceptedWithinClockTolerance) {
+          console.warn(
+            '[user-prefs] GET 401 for token accepted within edge clock tolerance (expected near-expiry, not drift)',
+          );
+          return jsonResponse({ error: 'UNAUTHENTICATED' }, 401, cors);
+        }
         console.warn('[user-prefs] GET convex auth drift:', err);
         captureSilentError(err, buildSentryContext(err, msg, {
           method: 'GET', convexFn: 'userPreferences:getPreferences',
@@ -134,7 +279,7 @@ export default async function handler(
   try {
     body = await req.json();
   } catch {
-    return jsonResponse({ error: 'Invalid JSON' }, 400, cors);
+    return finish(jsonResponse({ error: 'Invalid JSON' }, 400, cors));
   }
 
   if (
@@ -142,7 +287,7 @@ export default async function handler(
     body.data === undefined ||
     typeof body.expectedSyncVersion !== 'number'
   ) {
-    return jsonResponse({ error: 'MISSING_FIELDS' }, 400, cors);
+    return finish(jsonResponse({ error: 'MISSING_FIELDS' }, 400, cors));
   }
 
   try {
@@ -152,27 +297,29 @@ export default async function handler(
       data: body.data,
       expectedSyncVersion: body.expectedSyncVersion,
       schemaVersion: typeof body.schemaVersion === 'number' ? body.schemaVersion : undefined,
-    })) as
-      | { ok: true; syncVersion: number }
-      | { ok: false; reason: 'CONFLICT'; actualSyncVersion: number };
-    // PR 3 (post-launch-stabilization): setPreferences now returns a
-    // discriminated result for CONFLICT instead of throwing. Wire shape
-    // to the client (HTTP 409 with actualSyncVersion) is unchanged. The
-    // change silences the dozens-per-day "Uncaught ConvexError" log surface
-    // in Convex Insights, which was just the intentional CAS guard. We no
-    // longer captureSilentError on CONFLICT either — PR 1.B's Sentry
-    // attribution served its purpose during the soak window (we used
-    // it to verify the stuck-bundle storm decayed) and is no longer
-    // needed now that CONFLICT is a normal return shape.
+    })) as SetPreferencesResult;
+    // Expected write denials return as a discriminated result so Convex can
+    // commit limiter bookkeeping and duplicate-counter cleanup. Wire shape to
+    // clients stays the same as the older thrown ConvexError paths below.
     if (result.ok === false) {
-      // Discriminated union narrows to the CONFLICT variant here.
-      return jsonResponse(
+      if (result.reason === 'BLOB_TOO_LARGE') {
+        return finish(jsonResponse({ error: 'BLOB_TOO_LARGE' }, 400, cors));
+      }
+      if (result.reason === 'RATE_LIMITED') {
+        console.warn('[user-prefs] POST convex write rate limit exceeded');
+        return finish(jsonResponse(
+          { error: 'RATE_LIMITED' },
+          429,
+          rateLimitHeaders(cors, result.limit, result.reset),
+        ));
+      }
+      return finish(jsonResponse(
         { error: 'CONFLICT', actualSyncVersion: result.actualSyncVersion },
         409,
         cors,
-      );
+      ));
     }
-    return jsonResponse({ syncVersion: result.syncVersion }, 200, cors);
+    return finish(jsonResponse({ syncVersion: result.syncVersion }, 200, cors));
   } catch (err: unknown) {
     const msg = err instanceof Error ? err.message : String(err);
     const kind = extractConvexErrorKind(err, msg);
@@ -183,7 +330,7 @@ export default async function handler(
     // have soaked on the new code, this branch is unreachable and can be
     // removed (along with handleConflictResponse).
     if (kind === 'CONFLICT') {
-      return handleConflictResponse(err, msg, {
+      return finish(handleConflictResponse(err, msg, {
         userId: session.userId,
         variant: body.variant,
         ctx,
@@ -191,17 +338,35 @@ export default async function handler(
         expectedSyncVersion: body.expectedSyncVersion,
         blobSize: body.data !== undefined ? JSON.stringify(body.data).length : 0,
         cors,
-      });
+      }));
     }
     if (kind === 'BLOB_TOO_LARGE') {
-      return jsonResponse({ error: 'BLOB_TOO_LARGE' }, 400, cors);
+      return finish(jsonResponse({ error: 'BLOB_TOO_LARGE' }, 400, cors));
+    }
+    if (kind === 'RATE_LIMITED') {
+      const limit = readConvexErrorNumber(err, 'limit') ?? USER_PREFS_WRITE_RATE_LIMIT;
+      const reset = readConvexErrorNumber(err, 'reset') ?? Date.now() + 60_000;
+      console.warn('[user-prefs] POST convex write rate limit exceeded');
+      return finish(jsonResponse(
+        { error: 'RATE_LIMITED' },
+        429,
+        rateLimitHeaders(cors, limit, reset),
+      ));
     }
     if (kind === 'UNAUTHENTICATED') {
-      // See GET branch above — UNAUTHENTICATED here means Clerk-vs-Convex
-      // auth drift (token already passed validateBearerToken). Capture
-      // at `warning` for visibility without paging — the observed pattern
-      // is transient single-event-per-user that recovers on client retry
-      // (WORLDMONITOR-QK).
+      // See GET branch above — a token the edge accepted only via the bounded
+      // clockTolerance aging past Convex's own leeway is expected near-expiry
+      // traffic, not drift; skip the drift capture for it. Every other
+      // UNAUTHENTICATED here means Clerk-vs-Convex auth drift (token already
+      // passed validateBearerToken). Capture at `warning` for visibility
+      // without paging — the observed pattern is transient
+      // single-event-per-user that recovers on client retry (WORLDMONITOR-QK).
+      if (session.acceptedWithinClockTolerance) {
+        console.warn(
+          '[user-prefs] POST 401 for token accepted within edge clock tolerance (expected near-expiry, not drift)',
+        );
+        return finish(jsonResponse({ error: 'UNAUTHENTICATED' }, 401, cors));
+      }
       console.warn('[user-prefs] POST convex auth drift:', err);
       captureSilentError(err, buildSentryContext(err, msg, {
         method: 'POST', convexFn: 'userPreferences:setPreferences',
@@ -211,7 +376,7 @@ export default async function handler(
         blobSize: body.data !== undefined ? JSON.stringify(body.data).length : 0,
         level: 'warning',
       }));
-      return jsonResponse({ error: 'UNAUTHENTICATED' }, 401, cors);
+      return finish(jsonResponse({ error: 'UNAUTHENTICATED' }, 401, cors));
     }
     if (kind === 'SERVICE_UNAVAILABLE') {
       // See GET branch above — Convex 503, transient. 503 + Retry-After
@@ -227,7 +392,7 @@ export default async function handler(
         blobSize: body.data !== undefined ? JSON.stringify(body.data).length : 0,
         level: 'warning',
       }));
-      return jsonResponse({ error: 'SERVICE_UNAVAILABLE' }, 503, { ...cors, 'Retry-After': '5' });
+      return finish(jsonResponse({ error: 'SERVICE_UNAVAILABLE' }, 503, { ...cors, 'Retry-After': '5' }));
     }
     console.error('[user-prefs] POST error:', err);
     captureSilentError(err, buildSentryContext(err, msg, {
@@ -237,7 +402,7 @@ export default async function handler(
       expectedSyncVersion: body.expectedSyncVersion,
       blobSize: body.data !== undefined ? JSON.stringify(body.data).length : 0,
     }));
-    return jsonResponse({ error: 'Failed to save preferences' }, 500, cors);
+    return finish(jsonResponse({ error: 'Failed to save preferences' }, 500, cors));
   }
 }
 
@@ -390,7 +555,7 @@ export function buildSentryContext(
       // bucket so on-call can tell worker-saturation apart from internal-500s
       // and genuine 503s when triaging (WORLDMONITOR-PG).
       : /"code":\s*"WorkerOverloaded"/.test(msg) ? 'convex_worker_overloaded'
-      : /\[Request ID:\s*[a-f0-9]+\]\s*Server Error/i.test(msg) ? 'convex_server_error'
+      : isOpaqueConvexServerError(msg) ? 'convex_server_error'
       // Cloudflare edge error (520-527) fronting the Convex deployment — see
       // _convex-error.js. Mapped to SERVICE_UNAVAILABLE (503 + Retry-After)
       // there; kept as its own Sentry bucket so on-call can tell CDN-layer
@@ -401,6 +566,14 @@ export function buildSentryContext(
       // A genuine client AbortSignal.timeout never carries an `error code: 52x`
       // substring, so this ordering steals no real-timeout events.
       : /error code:\s*52[0-7]\b/i.test(msg) ? 'transport_cloudflare'
+      // Response-body JSON parse failure (truncated/corrupt Convex response —
+      // WORLDMONITOR-YV). Keyed on the error NAME, not message substrings,
+      // mirroring the detector in _convex-error.js so the 503 mapping and
+      // this bucket stay in lockstep. Checked BEFORE the /timeout/ branch:
+      // V8's `... is not valid JSON` message embeds a snippet of the
+      // offending body, and a snippet containing "timeout"/"aborted" prose
+      // would otherwise steal the event into transport_timeout.
+      : errName === 'SyntaxError' && /\bJSON\b/.test(msg) ? 'transport_malformed_response'
       : /timeout|timed out|aborted/i.test(msg) ? 'transport_timeout'
       : /fetch failed|network|ECONN|ENOTFOUND|getaddrinfo/i.test(msg) ? 'transport_network'
       : 'unknown');

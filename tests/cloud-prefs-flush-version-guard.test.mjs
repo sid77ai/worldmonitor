@@ -29,18 +29,13 @@ describe('cloud prefs flush version guardrails', () => {
     );
     assert.match(
       flushBody,
-      /if \(!res\.ok\) return;/,
-      'flushOnUnload must leave local state untouched on 409/5xx so conflict-merge recovers',
+      /rearmTemporaryCloudPrefsRetry\([\s\S]*status: res.status,[\s\S]*setRetryTimer:[\s\S]*uploadNow:[\s\S]*return;/,
+      'flushOnUnload must requeue observable 429/503 keepalive failures instead of stranding the final save',
     );
     assert.match(
       flushBody,
-      /setSyncVersion\(body\.syncVersion\)/,
-      'flushOnUnload must persist the new syncVersion on a 200',
-    );
-    assert.match(
-      flushBody,
-      /clearSettledDirtyKeys\(blob\)/,
-      'flushOnUnload must settle the dirty keys it durably uploaded',
+      /applyObservableCloudPrefsFlushSuccess\([\s\S]*syncVersion: body\?\.syncVersion,[\s\S]*setSyncVersion,[\s\S]*clearSettledDirtyKeys: \(\) => clearSettledDirtyKeys\(blob\)/,
+      'flushOnUnload must route successful observable responses through the behavior-tested flush helper',
     );
   });
 
@@ -52,42 +47,42 @@ describe('cloud prefs flush version guardrails', () => {
     );
     assert.match(
       flushBody,
-      /if \(_authGeneration !== myGeneration\) return;/,
+      /getAuthGeneration: \(\) => _authGeneration/,
       'flushOnUnload must not resurrect sync state after sign-out/user switch',
     );
     assert.match(
       flushBody,
-      /if \(body\.syncVersion <= getSyncVersion\(\)\) return;/,
+      /getSyncVersion,/,
       'flushOnUnload must never regress the version past a newer upload',
+    );
+  });
+
+  it('queues hidden-tab snapshots behind an active preference writer', () => {
+    assert.match(
+      flushBody,
+      /if \(_syncOperations\.busy\) \{[\s\S]*void uploadNow\(_currentVariant\);[\s\S]*return;[\s\S]*\}/,
+      'flushOnUnload must fold its latest snapshot into the serialized upload drain when another writer is active',
+    );
+    assert.match(
+      flushBody,
+      /void _syncOperations\.run\(async \(\) => \{[\s\S]*await fetch\('\/api\/user-prefs'/,
+      'an idle keepalive flush must own the same serialized write queue as sign-in and normal uploads',
     );
   });
 
   it('only claims synced when nothing newer is pending or in flight', () => {
     // The debounce callback nulls _debounceTimer synchronously BEFORE
-    // uploadNow starts awaiting, so the timer alone cannot distinguish
-    // "idle" from "upload mid-flight" — a late flush response would flash
-    // 'synced' during an active upload (Greptile P2 on PR #4267).
+    // uploadNow starts awaiting, and an upload can also be queued behind the
+    // flush itself. The shared promise covers both active and queued phases.
     assert.match(
       flushBody,
-      /if \(_debounceTimer === null && _uploadsInFlight === 0\) setState\('synced'\);/,
-      'flushOnUnload must not claim synced while a debounce is armed or an upload is in flight',
+      /isIdle: \(\) => _debounceTimer === null && _activeUploadPromise === null,[\s\S]*setSynced: \(\) => setState\('synced'\)/,
+      'flushOnUnload must not claim synced while a debounce is armed or an upload is active or queued',
     );
-    const uploadNowBody = (() => {
-      const start = cloudSyncSrc.indexOf('async function uploadNow');
-      assert.notEqual(start, -1, 'uploadNow must exist in cloud-prefs-sync.ts');
-      const end = cloudSyncSrc.indexOf('function schedulePrefUpload', start);
-      assert.notEqual(end, -1, 'uploadNow must precede schedulePrefUpload');
-      return cloudSyncSrc.slice(start, end);
-    })();
-    assert.match(
-      uploadNowBody,
-      /_uploadsInFlight \+= 1;/,
-      'uploadNow must mark itself in flight before any async work',
-    );
-    assert.match(
-      uploadNowBody,
-      /\} finally \{\s*_uploadsInFlight -= 1;\s*\}/,
-      'uploadNow must balance the in-flight counter on every exit path',
+    assert.doesNotMatch(
+      cloudSyncSrc,
+      /_uploadsInFlight/,
+      'a perform-only counter cannot represent an upload waiting in the serialized queue',
     );
   });
 });

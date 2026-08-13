@@ -4,11 +4,13 @@ import { premiumFetch } from '@/services/premium-fetch';
 import { IS_EMBEDDED_PREVIEW } from '@/utils/embedded-preview';
 import { hasPremiumAccess } from '@/services/panel-gating';
 import { subscribeAuthState } from '@/services/auth-state';
-import { IntelligenceServiceClient } from '@/generated/client/worldmonitor/intelligence/v1/service_client';
+import { onEntitlementChange } from '@/services/entitlements';
+
 import type { RegionalSnapshot, RegimeTransition, RegionalBrief } from '@/generated/client/worldmonitor/intelligence/v1/service_client';
 import { h, replaceChildren, setTrustedHtml, trustedHtml } from '@/utils/dom-utils';
 import { escapeHtml } from '@/utils/sanitize';
 import { BOARD_REGIONS, DEFAULT_REGION_ID, buildBoardHtml, buildRegimeHistoryBlock, buildWeeklyBriefBlock, isLatestSequence } from './regional-intelligence-board-utils';
+import { IntelligenceServiceClient } from '@/services/generated-rpc-clients';
 
 // get-regional-snapshot + get-regime-history + get-regional-brief are
 // premium-gated. Plain globalThis.fetch skips Clerk/tester/api-key injection
@@ -68,6 +70,7 @@ export class RegionalIntelligenceBoard extends Panel {
    * previous "Panel has no destroy hook" comment was wrong.
    */
   private authUnsubscribe: (() => void) | null = null;
+  private entitlementUnsubscribe: (() => void) | null = null;
 
   constructor() {
     super({
@@ -108,20 +111,8 @@ export class RegionalIntelligenceBoard extends Panel {
     // session hasn't resolved at panel-construction time would see
     // renderEmpty() and then stay empty forever even after sign-in, because
     // nothing else triggers loadCurrent for the current region.
-    this.authUnsubscribe = subscribeAuthState(() => {
-      const hasPremium = hasPremiumAccess();
-      if (hasPremium && !this.lastHadPremium) {
-        this.lastHadPremium = true;
-        void this.loadCurrent();
-      } else if (!hasPremium && this.lastHadPremium) {
-        // Entitlement was revoked (sign-out, subscription ended) — blank
-        // the panel so stale data doesn't linger for a user who can no
-        // longer see it. Panel locking separately re-applies via
-        // panel-layout's auth subscription.
-        this.lastHadPremium = false;
-        this.renderEmpty();
-      }
-    });
+    this.authUnsubscribe = subscribeAuthState(() => this.handlePremiumAccessChange());
+    this.entitlementUnsubscribe = onEntitlementChange(() => this.handlePremiumAccessChange());
   }
 
   /** Public API for tests and agent tools: force-load a region directly. */
@@ -134,6 +125,8 @@ export class RegionalIntelligenceBoard extends Panel {
   override destroy(): void {
     this.authUnsubscribe?.();
     this.authUnsubscribe = null;
+    this.entitlementUnsubscribe?.();
+    this.entitlementUnsubscribe = null;
     // Invalidate any in-flight loadCurrent: the existing sequence guard
     // (see `isLatestSequence` checks) drops responses whose sequence no
     // longer matches `latestSequence`. Bumping it here ensures a pending
@@ -141,6 +134,22 @@ export class RegionalIntelligenceBoard extends Panel {
     // render into a detached DOM tree.
     this.latestSequence += 1;
     super.destroy();
+  }
+
+  private handlePremiumAccessChange(): void {
+    const hasPremium = hasPremiumAccess();
+    if (hasPremium && !this.lastHadPremium) {
+      this.lastHadPremium = true;
+      void this.loadCurrent();
+    } else if (!hasPremium && this.lastHadPremium) {
+      // Entitlement was revoked (sign-out, subscription ended) — blank
+      // the panel so stale data doesn't linger for a user who can no
+      // longer see it. Panel locking separately re-applies via
+      // panel-layout's auth subscription.
+      this.lastHadPremium = false;
+      this.latestSequence += 1;
+      this.renderEmpty();
+    }
   }
 
   private async loadCurrent(): Promise<void> {
@@ -289,15 +298,15 @@ export class RegionalIntelligenceBoard extends Panel {
   }
 
   private renderLoading(): void {
-    setTrustedHtml(this.body, trustedHtml('<div class="rib-status" style="padding:16px;color:var(--text-dim);font-size:12px">Loading regional intelligence…</div>', "legacy direct innerHTML migration"));
+    setTrustedHtml(this.body, trustedHtml('<div class="rib-status" style="padding:16px;color:var(--text-dim);font-size:calc(12px * var(--wm-panel-effective-scale, 1))">Loading regional intelligence…</div>', "legacy direct innerHTML migration"));
   }
 
   private renderEmpty(): void {
-    setTrustedHtml(this.body, trustedHtml('<div class="rib-status" style="padding:16px;color:var(--text-dim);font-size:12px">Regional intelligence is being refreshed. Try selecting another region above.</div>', "legacy direct innerHTML migration"));
+    setTrustedHtml(this.body, trustedHtml('<div class="rib-status" style="padding:16px;color:var(--text-dim);font-size:calc(12px * var(--wm-panel-effective-scale, 1))">Regional intelligence is being refreshed. Try selecting another region above.</div>', "legacy direct innerHTML migration"));
   }
 
   private renderError(message: string): void {
-    setTrustedHtml(this.body, trustedHtml(`<div class="rib-status rib-status-error" style="padding:16px;color:var(--danger);font-size:12px">We couldn't load this region right now: ${escapeHtml(message)}</div>`, "legacy direct innerHTML migration"));
+    setTrustedHtml(this.body, trustedHtml(`<div class="rib-status rib-status-error" style="padding:16px;color:var(--danger);font-size:calc(12px * var(--wm-panel-effective-scale, 1))">We couldn't load this region right now: ${escapeHtml(message)}</div>`, "legacy direct innerHTML migration"));
   }
 
   /** Render the full board HTML from a hydrated snapshot + optional Phase 3 data.
@@ -314,7 +323,7 @@ export class RegionalIntelligenceBoard extends Panel {
     if (fallbackFrom) {
       const requestedLabel = BOARD_REGIONS.find(r => r.id === fallbackFrom)?.label ?? fallbackFrom;
       const actualLabel = BOARD_REGIONS.find(r => r.id === snapshot.regionId)?.label ?? snapshot.regionId;
-      html += `<div class="rib-fallback-notice" style="padding:10px 16px;margin:0 0 8px;background:var(--bg-elevated,rgba(255,255,255,0.04));border-left:3px solid var(--warning,#d4a015);font-size:12px;color:var(--text-dim);line-height:1.5">${escapeHtml(requestedLabel)} is being refreshed — showing ${escapeHtml(actualLabel)} in the meantime.</div>`;
+      html += `<div class="rib-fallback-notice" style="padding:10px 16px;margin:0 0 8px;background:var(--bg-elevated,rgba(255,255,255,0.04));border-left:3px solid var(--warning,#d4a015);font-size:calc(12px * var(--wm-panel-effective-scale, 1));color:var(--text-dim);line-height:1.5">${escapeHtml(requestedLabel)} is being refreshed — showing ${escapeHtml(actualLabel)} in the meantime.</div>`;
     }
     html += buildBoardHtml(snapshot);
     // Phase 3 blocks: only render when the RPC succeeded (non-null).

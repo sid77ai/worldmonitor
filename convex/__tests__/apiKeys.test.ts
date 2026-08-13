@@ -1,5 +1,5 @@
 import { convexTest } from "convex-test";
-import { expect, test, describe } from "vitest";
+import { afterEach, beforeEach, expect, test, describe, vi } from "vitest";
 import schema from "../schema";
 import { api, internal } from "../_generated/api";
 import { getFeaturesForPlan } from "../lib/entitlements";
@@ -43,6 +43,26 @@ async function seedApiEntitlement(
       validUntil: opts.validUntil ?? FUTURE,
       updatedAt: NOW,
     });
+  });
+}
+
+async function seedActiveApiKeys(
+  t: ReturnType<typeof convexTest>,
+  userId: string,
+  count: number,
+) {
+  await t.run(async (ctx) => {
+    const now = Date.now();
+    for (let i = 1; i <= count; i++) {
+      const args = makeKeyArgs(i);
+      await ctx.db.insert("userApiKeys", {
+        userId,
+        name: args.name,
+        keyPrefix: args.keyPrefix,
+        keyHash: args.keyHash,
+        createdAt: now - (count - i) * 1000,
+      });
+    }
   });
 }
 
@@ -123,7 +143,42 @@ describe("createApiKey", () => {
     await expect(
       asApiUser.mutation(api.apiKeys.createApiKey, makeKeyArgs(6)),
     ).rejects.toThrow(/KEY_LIMIT_REACHED/);
+
+    const keys = await asApiUser.query(api.apiKeys.listApiKeys, {});
+    expect(keys.filter((k: any) => !k.revokedAt)).toHaveLength(5);
+    expect(keys.filter((k: any) => k.revokedAt)).toHaveLength(0);
   });
+
+  for (const overflow of [
+    { seededActive: 6, nextKey: 7, revokedNames: ["test-key-1", "test-key-2"] },
+    {
+      seededActive: 8,
+      nextKey: 9,
+      revokedNames: ["test-key-1", "test-key-2", "test-key-3", "test-key-4"],
+    },
+  ]) {
+    test(`race-leftover overflow from ${overflow.seededActive} active keys converges back to 5 active keys while creating`, async () => {
+      // convex-test serializes mutations, so seed the post-race over-cap state directly.
+      const t = convexTest(schema, modules);
+      await seedApiEntitlement(t, "user-api");
+      await seedActiveApiKeys(t, "user-api", overflow.seededActive);
+
+      const asApiUser = t.withIdentity(API_USER);
+      const created = await asApiUser.mutation(
+        api.apiKeys.createApiKey,
+        makeKeyArgs(overflow.nextKey),
+      );
+      expect(created.name).toBe(`test-key-${overflow.nextKey}`);
+
+      const keys = await asApiUser.query(api.apiKeys.listApiKeys, {});
+      const active = keys.filter((k: any) => !k.revokedAt);
+      const revoked = keys.filter((k: any) => k.revokedAt);
+      expect(active).toHaveLength(5);
+      expect(revoked).toHaveLength(overflow.revokedNames.length);
+      expect(revoked.map((k: any) => k.name).sort()).toEqual(overflow.revokedNames);
+      expect(active.some((k: any) => k.name === `test-key-${overflow.nextKey}`)).toBe(true);
+    });
+  }
 
   test("revoked keys do not count toward the limit", async () => {
     const t = convexTest(schema, modules);
@@ -282,6 +337,19 @@ describe("listApiKeys", () => {
     const otherKeys = await t.withIdentity(OTHER_USER).query(api.apiKeys.listApiKeys, {});
     expect(otherKeys).toEqual([]);
   });
+
+  test("returns empty during an unauthenticated query race", async () => {
+    // WORLDMONITOR-XM: the settings query can fire while Convex auth briefly
+    // disappears during initial auth, sign-out, or token rotation. Seed a real
+    // user's key to prove the unauthenticated result is empty rather than a
+    // throw or an accidental cross-user read.
+    const t = convexTest(schema, modules);
+    await seedApiEntitlement(t, "user-api");
+    await t.withIdentity(API_USER).mutation(api.apiKeys.createApiKey, makeKeyArgs(1));
+
+    const keys = await t.query(api.apiKeys.listApiKeys, {});
+    expect(keys).toEqual([]);
+  });
 });
 
 // ---------------------------------------------------------------------------
@@ -388,5 +456,101 @@ describe("touchKeyLastUsed", () => {
 
     // Should not throw
     await t.mutation(internal.apiKeys.touchKeyLastUsed, { keyId: created.id });
+  });
+});
+
+// ---------------------------------------------------------------------------
+// HTTP route /api/internal-validate-api-key — touch scheduling gate
+//
+// Convex Insights (2026-08): apiKeys:touchKeyLastUsed produced 1,036 OCC
+// write conflicts on userApiKeys in 14 days (max retry depth 3), because the
+// route scheduled a touch on EVERY validation and the mutation's internal
+// 5-minute debounce is a read-then-write: at each debounce-boundary every
+// concurrently scheduled touch reads the same stale lastUsedAt and they all
+// patch the same hot document. The gate moves the staleness check to the
+// route, so a fresh key schedules NOTHING — the herd never forms.
+//
+// The observable for "was a touch scheduled": queue a validate inside the
+// debounce window, let the fake clock pass the boundary, THEN drain the
+// scheduler. A queued touch would now see a stale lastUsedAt and write; a
+// gated route queued nothing, so lastUsedAt must not move.
+// ---------------------------------------------------------------------------
+
+describe("HTTP route /api/internal-validate-api-key — touch scheduling gate", () => {
+  const SHARED_SECRET = "test-shared-secret";
+  const T0 = new Date("2026-08-13T00:00:00Z").getTime();
+
+  beforeEach(() => {
+    process.env.CONVEX_SERVER_SHARED_SECRET = SHARED_SECRET;
+  });
+  afterEach(() => {
+    delete process.env.CONVEX_SERVER_SHARED_SECRET;
+    vi.useRealTimers();
+  });
+
+  async function validate(t: ReturnType<typeof convexTest>, keyHash: string) {
+    return t.fetch("/api/internal-validate-api-key", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "x-convex-shared-secret": SHARED_SECRET,
+      },
+      body: JSON.stringify({ keyHash }),
+    });
+  }
+
+  async function readLastUsedAt(t: ReturnType<typeof convexTest>, keyHash: string) {
+    return t.run(async (ctx) => {
+      const row = await ctx.db
+        .query("userApiKeys")
+        .withIndex("by_keyHash", (q) => q.eq("keyHash", keyHash))
+        .unique();
+      return row?.lastUsedAt;
+    });
+  }
+
+  test("validate inside the debounce window schedules no touch; after expiry it does", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(T0);
+    const t = convexTest(schema, modules);
+    await seedApiEntitlement(t, "user-api");
+    await t.withIdentity(API_USER).mutation(api.apiKeys.createApiKey, makeKeyArgs(1));
+    const keyHash = makeKeyArgs(1).keyHash;
+
+    // Phase 1 — first validate: lastUsedAt unset, so the touch must be scheduled.
+    const res1 = await validate(t, keyHash);
+    expect(res1.status).toBe(200);
+    await t.finishAllScheduledFunctions(vi.runAllTimers);
+    expect(await readLastUsedAt(t, keyHash)).toBe(T0);
+
+    // Phase 2 — validate at T0+2min (inside the 5-min debounce). Leave the
+    // scheduler undrained and move past the boundary before draining: a
+    // queued touch would execute with a stale read and write T0+6min.
+    vi.setSystemTime(T0 + 2 * 60_000);
+    const res2 = await validate(t, keyHash);
+    expect(res2.status).toBe(200);
+    vi.setSystemTime(T0 + 6 * 60_000);
+    await t.finishAllScheduledFunctions(vi.runAllTimers);
+    expect(await readLastUsedAt(t, keyHash)).toBe(T0);
+
+    // Phase 3 — validate after expiry: the gate must reopen.
+    const res3 = await validate(t, keyHash);
+    expect(res3.status).toBe(200);
+    await t.finishAllScheduledFunctions(vi.runAllTimers);
+    expect(await readLastUsedAt(t, keyHash)).toBe(T0 + 6 * 60_000);
+  });
+
+  test("response body does not leak lastUsedAt (gateway contract unchanged)", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(T0);
+    const t = convexTest(schema, modules);
+    await seedApiEntitlement(t, "user-api");
+    await t.withIdentity(API_USER).mutation(api.apiKeys.createApiKey, makeKeyArgs(1));
+
+    const res = await validate(t, makeKeyArgs(1).keyHash);
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as Record<string, unknown>;
+    expect(Object.keys(body).sort()).toEqual(["id", "name", "userId"]);
+    await t.finishAllScheduledFunctions(vi.runAllTimers);
   });
 });

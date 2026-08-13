@@ -1,4 +1,4 @@
-import { calculateCII, type CountryScore } from './country-instability';
+import type { CountryScore } from './country-instability';
 import { getCachedCountryScore, normalizeCiiCountryCode } from './cached-risk-scores';
 import type { ClusteredEvent } from '@/types';
 import type { ThreatLevel } from './threat-classifier';
@@ -64,11 +64,7 @@ export function collectStoryData(
   convergence?: { score: number; signalTypes: string[]; regionalDescriptions: string[] } | null,
 ): StoryData {
   const normalizedCountryCode = normalizeCiiCountryCode(countryCode);
-  let countryScore: CountryScore | null = getCachedCountryScore(normalizedCountryCode);
-  if (!countryScore) {
-    const scores = calculateCII();
-    countryScore = scores.find(s => s.code === normalizedCountryCode) || null;
-  }
+  const countryScore: CountryScore | null = getCachedCountryScore(normalizedCountryCode);
 
   const keywords = CURATED_COUNTRIES[normalizedCountryCode]?.scoringKeywords || [countryName.toLowerCase()];
   const countryNews = allNews.filter(e => {
@@ -117,7 +113,13 @@ export function collectStoryData(
     news: sortedNews.slice(0, 5).map(n => ({
       title: n.primaryTitle,
       threatLevel: (n.threat?.level || 'info') as ThreatLevel,
-      sourceCount: n.sourceCount,
+      // #6428: the shared story card renders "N sources" — publishers, not
+      // articles (see story-renderer.ts). Guarded like its sibling call sites
+      // because TS's "required" is not a runtime guarantee here: playback
+      // restores ClusteredEvent objects straight out of the IndexedDB snapshot
+      // (event-handlers.ts restoreSnapshot, 7-day retention), so a cluster
+      // persisted before this field existed arrives without it.
+      sourceCount: n.uniquePublisherCount ?? 0,
     })),
     theater: theater ? {
       theaterName: theater.theaterName,

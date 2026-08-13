@@ -1,83 +1,9 @@
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
-import { resolve } from 'node:path';
 import { describe, it } from 'node:test';
-import { transformSync } from 'esbuild';
-
-const root = resolve(import.meta.dirname, '..');
-const conflictServiceSource = readFileSync(resolve(root, 'src/services/conflict/index.ts'), 'utf8');
-
-let moduleCounter = 0;
-
-function replaceRequired(source: string, search: string | RegExp, replacement: string, label: string): string {
-  const patched = source.replace(search, replacement);
-  assert.notEqual(patched, source, `failed to patch conflict service import: ${label}`);
-  return patched;
-}
-
-async function loadUcdpDeriver() {
-  let patched = replaceRequired(
-    conflictServiceSource,
-    "import { getRpcBaseUrl } from '@/services/rpc-client';",
-    "const getRpcBaseUrl = () => '';",
-    'rpc-client',
-  );
-  patched = replaceRequired(
-    patched,
-    /import \{\n[\s\S]*?\} from '@\/generated\/client\/worldmonitor\/conflict\/v1\/service_client';/,
-    `class ConflictServiceClient {
-  constructor(..._args: unknown[]) {}
-  listAcledEvents() { return { events: [], pagination: undefined }; }
-  listUcdpEvents() { return { events: [], pagination: undefined }; }
-}
-class ApiError extends Error {}
-type AcledConflictEvent = any;
-type UcdpViolenceEvent = any;
-type HumanitarianCountrySummary = any;
-type ListAcledEventsResponse = any;
-type ListUcdpEventsResponse = any;
-type GetHumanitarianSummaryResponse = any;
-type GetHumanitarianSummaryBatchResponse = any;
-type IranEvent = any;
-type ListIranEventsResponse = any;`,
-    'generated conflict client',
-  );
-  patched = replaceRequired(
-    patched,
-    "import type { UcdpGeoEvent, UcdpEventType } from '@/types';",
-    'type UcdpGeoEvent = any; type UcdpEventType = any;',
-    'types',
-  );
-  patched = replaceRequired(
-    patched,
-    "import { createCircuitBreaker } from '@/utils';",
-    'const createCircuitBreaker = (_config: unknown) => ({ execute: async (_fn: unknown, fallback: unknown) => fallback });',
-    'utils',
-  );
-  patched = replaceRequired(
-    patched,
-    "import { getHydratedData } from '@/services/bootstrap';",
-    'const getHydratedData = (_key: string) => null;',
-    'bootstrap',
-  );
-  patched = replaceRequired(
-    patched,
-    "import { toApiUrl } from '@/services/runtime';",
-    'const toApiUrl = (path: string) => path;',
-    'runtime',
-  );
-  patched = `${patched}\nexport { deriveUcdpClassifications };\n`;
-
-  const transformed = transformSync(patched, {
-    loader: 'ts',
-    format: 'esm',
-    target: 'es2022',
-  });
-  const dataUrl = `data:text/javascript;base64,${Buffer.from(transformed.code).toString('base64')}#${++moduleCounter}`;
-  return (await import(dataUrl)) as {
-    deriveUcdpClassifications: (events: any[]) => Map<string, { intensity: string }>;
-  };
-}
+import {
+  deriveConflictHistory,
+  deriveUcdpClassifications,
+} from '../src/services/conflict/ucdp-classify.ts';
 
 function ucdpEvent(country: string, deathsBest: number, dateStart: number) {
   return {
@@ -89,8 +15,7 @@ function ucdpEvent(country: string, deathsBest: number, dateStart: number) {
 }
 
 describe('frontend UCDP classification date guard', () => {
-  it('ignores future and non-finite dates while preserving valid current/past rows', async () => {
-    const { deriveUcdpClassifications } = await loadUcdpDeriver();
+  it('ignores future and non-finite dates while preserving valid current/past rows', () => {
     const now = 1_700_000_000_000;
     const dayMs = 24 * 60 * 60 * 1000;
     const twoYearsMs = 2 * 365 * dayMs;
@@ -123,19 +48,8 @@ describe('frontend UCDP classification date guard', () => {
   });
 });
 
-async function loadDeriveConflictHistory() {
-  const mod = (await loadUcdpDeriver()) as unknown as {
-    deriveConflictHistory: (
-      zone: { center: [number, number]; startDate?: string },
-      events: Array<{ latitude: number; longitude: number; deaths_best?: number }>,
-    ) => { conflictSince: string | null; recordedFatalities: number };
-  };
-  return mod.deriveConflictHistory;
-}
-
 describe('deriveConflictHistory', () => {
-  it('takes CONFLICT SINCE from the static startDate year, not the UCDP trailing window', async () => {
-    const deriveConflictHistory = await loadDeriveConflictHistory();
+  it('takes CONFLICT SINCE from the static startDate year, not the UCDP trailing window', () => {
     // UCDP feed is only a ~1yr trailing slice, so a 2026 event must NOT become "since".
     const events = [{ latitude: 48.5, longitude: 31, deaths_best: 100, date_start: '2026-01-01' }];
     const result = deriveConflictHistory({ center: [31, 48.5], startDate: 'Feb 24, 2022' }, events);
@@ -143,15 +57,13 @@ describe('deriveConflictHistory', () => {
     assert.equal(result.recordedFatalities, 100);
   });
 
-  it('returns null conflictSince when the zone has no startDate', async () => {
-    const deriveConflictHistory = await loadDeriveConflictHistory();
+  it('returns null conflictSince when the zone has no startDate', () => {
     const result = deriveConflictHistory({ center: [31, 48.5] }, []);
     assert.equal(result.conflictSince, null);
     assert.equal(result.recordedFatalities, 0);
   });
 
-  it('applies a cos(latitude) correction so the radius is isotropic in real distance', async () => {
-    const deriveConflictHistory = await loadDeriveConflictHistory();
+  it('applies a cos(latitude) correction so the radius is isotropic in real distance', () => {
     // At 60°N, cos(lat)=0.5: an event 4° east is ~2° in real distance (inside the
     // 3° radius) and MUST be counted. A raw degree filter would wrongly exclude it.
     const events = [{ latitude: 60, longitude: 4, deaths_best: 50, date_start: '2024-01-01' }];

@@ -6,6 +6,11 @@
  * entry chunk. Keep pre-init queuing in `sentry-defer.ts`; keep SDK setup here.
  */
 
+import { isDebugBearRumScriptFrame } from './debugbear-rum';
+import { isIosLikeUserAgent } from './platform-ua';
+import { SENTRY_ALLOW_URLS } from './sentry-allow-urls';
+import { getSentryBuildMetadata } from './sentry-build-metadata';
+
 type SentryNs = typeof import('@sentry/browser');
 
 // Known third-party hosts fetched by MapLibre (tiles, styles, glyphs, sprites).
@@ -30,21 +35,38 @@ const THIRD_PARTY_FETCH_HOST_ALLOWLIST = new Set([
   // ignoreError. NOT our `api.worldmonitor.app`, which stays off the list so
   // genuine API regressions still surface (WORLDMONITOR-SA/SB).
   'clerk.worldmonitor.app',
+  // DebugBear RUM beacon collector. We embed the DebugBear RUM script
+  // (`src/bootstrap/debugbear-rum.ts` → cdn.debugbear.com) whose collector
+  // POSTs field metrics to `data.debugbear.com`; a leaked
+  // `NetworkError ... (data.debugbear.com)` / `Failed to fetch (data.debugbear.com)`
+  // is a dropped monitoring beacon (adblock / network blip) — invisible to the
+  // user and unactionable, same disposition as the Clerk-SDK-internal fetch
+  // above. NOT `api.worldmonitor.app` (stays off so real API regressions
+  // surface). WORLDMONITOR-RP.
+  'data.debugbear.com',
+  // Self-hosted Umami analytics collector (`src/services/analytics.ts` loads
+  // `abacus.worldmonitor.app/script.js`, whose tracker POSTs events to
+  // `/api/send`). Same disposition as the DebugBear beacon above: a dropped
+  // analytics beacon is invisible to the user and unactionable — typically an
+  // ad-blocker or a fetch-wrapping extension killing the POST. It reaches
+  // Sentry despite the extension gate because the leaked rejection carries our
+  // Vite `window.fetch` trampolines, which make hasFirstParty true. Serves no
+  // product data, so an abacus outage belongs to uptime monitoring, not a
+  // per-user Sentry error. NOT `api.worldmonitor.app` (stays off so real API
+  // regressions surface). WORLDMONITOR-WH/WJ.
+  'abacus.worldmonitor.app',
 ]);
 
 function buildSentryInitOptions(): Parameters<SentryNs['init']>[0] {
   const sentryDsn = import.meta.env.VITE_SENTRY_DSN?.trim();
   return {
     dsn: sentryDsn || undefined,
-    release: `worldmonitor@${__APP_VERSION__}`,
+    ...getSentryBuildMetadata(__APP_VERSION__, __BUILD_HASH__),
     environment: (location.hostname === 'worldmonitor.app' || location.hostname.endsWith('.worldmonitor.app')) ? 'production'
       : location.hostname.includes('vercel.app') ? 'preview'
       : 'development',
     enabled: Boolean(sentryDsn) && !location.hostname.startsWith('localhost') && !('__TAURI_INTERNALS__' in window),
-    allowUrls: [
-      /https?:\/\/(www\.|tech\.|finance\.|commodity\.|happy\.)?worldmonitor\.app/,
-      /https?:\/\/.*\.vercel\.app/,
-    ],
+    allowUrls: SENTRY_ALLOW_URLS,
     sendDefaultPii: true,
     tracesSampleRate: 0.1,
     ignoreErrors: [
@@ -166,7 +188,6 @@ function buildSentryInitOptions(): Parameters<SentryNs['init']>[0] {
       /Se requiere plan premium/,
       /hybridExecute is not defined/,
       /reading 'postMessage'/,
-      /appendChild.*Unexpected token/,
       /\bmag is not defined\b/,
       /evaluating '[^']*\.luma/,
       /translateNotifyError/,
@@ -298,6 +319,7 @@ function buildSentryInitOptions(): Parameters<SentryNs['init']>[0] {
       /Response cannot have a body with the given status/, // Safari: Response constructor with 204/304 + body
       /ClerkJS: Network error/, // Clerk SDK transient network failures on user devices
       /^ClerkJS: Response: needs_(?:first|second)_factor\b/, // Clerk SDK auth-flow branch not yet supported; SDK-internal limitation, not our code — WORLDMONITOR-Q1. Narrow to the observed `needs_*_factor` family so future actionable `ClerkJS: Response: <something>` errors (e.g. misconfigured redirect URI) still surface.
+      /\[clerk\] failed to load/, // Clerk SDK failed to load its own UI chunk from clerk.worldmonitor.app — SDK-internal load failure, not our code (WORLDMONITOR-??: Yandex Browser 26.4).
       /doesn't provide an export named/, // stale cached chunk after deploy references removed export
       /Possible side-effect in debug-evaluate/, // Chrome DevTools internal EvalError
       /ConvexError: CONFLICT/, // Expected OCC rejection on concurrent preference saves
@@ -325,6 +347,14 @@ function buildSentryInitOptions(): Parameters<SentryNs['init']>[0] {
       const nonInfraFrames = frames.filter(f => f.filename && f.filename !== '<anonymous>' && f.filename !== '[native code]' && !/\/sentry-[A-Za-z0-9_-]+\.js/.test(f.filename));
       const hasFirstParty = nonInfraFrames.some(f => firstPartyFile(f.filename ?? ''));
       const hasAnyStack = nonInfraFrames.length > 0;
+      // Platform gate for the two iOS-scoped filters below. MUST come from the
+      // User-Agent, not `event.contexts.os` — the browser SDK never populates that
+      // context; Sentry derives it at ingest, long after beforeSend runs. Reading it
+      // here always yielded '' and left both filters unreachable (see platform-ua.ts).
+      const isIosLike = isIosLikeUserAgent(
+        typeof navigator === 'undefined' ? '' : navigator.userAgent ?? '',
+        typeof navigator === 'undefined' ? 0 : navigator.maxTouchPoints ?? 0,
+      );
       // Suppress maplibre internal null-access crashes (light, placement) only when stack is in map chunk
       if (/this\.style\._layers|reading '_layers'|this\.(light|sky) is null|can't access property "(id|type|setFilter|bind)"[,] ?[\w.]+ is (null|undefined)|can't access property "(id|type)" of null|Cannot read properties of null \(reading '(id|type|setFilter|_layers)'\)|null is not an object \(evaluating '\w{1,3}\.(id|style)|^\w{1,2} is null$/.test(msg)) {
         if (frames.some(f => /\/(map|maplibre|deck-stack)-[A-Za-z0-9_-]+\.js/.test(f.filename ?? ''))) return null;
@@ -336,11 +366,14 @@ function buildSentryInitOptions(): Parameters<SentryNs['init']>[0] {
       // so a self-hosted R2 PMTiles / first-party basemap regression isn't silently dropped just
       // because its stack happens to be all-vendor frames (WORLDMONITOR-NE/NF follow-up).
       const excType = event.exception?.values?.[0]?.type ?? '';
-      // `TypeError: Failed to fetch (<host>)` shape — emitted by maplibre's AJAX
-      // wrapper AND by first-party fetch callers that surface a host-suffixed
-      // network error. The host allowlist below is the load-bearing safety;
-      // this match is just the shape detector.
-      const isHostScopedFetchFailure = excType === 'TypeError' && /^Failed to fetch \([^)]+\)$/.test(msg);
+      // Host-suffixed fetch-failure shapes — Chrome/Edge `Failed to fetch (<host>)`
+      // (maplibre's AJAX wrapper AND first-party fetch callers) and Firefox
+      // `NetworkError when attempting to fetch resource. (<host>)` (the
+      // engine-equivalent phrasing, e.g. an embedded SDK's beacon fetch —
+      // WORLDMONITOR-RP). Both route through the host allowlist below, which is
+      // the load-bearing safety; this match is just the shape detector.
+      const isHostScopedFetchFailure = excType === 'TypeError'
+        && /^(?:Failed to fetch|NetworkError when attempting to fetch resource\.) \([^)]+\)$/.test(msg);
       if (!isHostScopedFetchFailure
           && (excType === 'TypeError' || excType === 'RangeError' || /^(?:TypeError|RangeError):/.test(msg))
           && frames.length > 0) {
@@ -359,7 +392,7 @@ function buildSentryInitOptions(): Parameters<SentryNs['init']>[0] {
       // real basemap / API regression is never silently dropped
       // (WORLDMONITOR-NE/NF, WORLDMONITOR-QG).
       if (isHostScopedFetchFailure) {
-        const hostMatch = msg.match(/^Failed to fetch \(([^)]+)\)$/);
+        const hostMatch = msg.match(/^(?:Failed to fetch|NetworkError when attempting to fetch resource\.) \(([^)]+)\)$/);
         const host = hostMatch?.[1];
         if (host && THIRD_PARTY_FETCH_HOST_ALLOWLIST.has(host)) return null;
       }
@@ -400,8 +433,7 @@ function buildSentryInitOptions(): Parameters<SentryNs['init']>[0] {
       // so a real `t.x` regression elsewhere on desktop still surfaces.
       if (/undefined is not an object \(evaluating 't\.x'\)|Cannot read properties of undefined \(reading 'x'\)/.test(msg)) {
         if (!hasFirstParty || frames.some(f => /\b_handleTouch\w*Dolly|OrbitControls/.test(f.function ?? ''))) return null;
-        const osName = ((event.contexts as any)?.os?.name as string) ?? '';
-        const isTouchOs = /^(iOS|iPadOS)$/.test(osName);
+        const isTouchOs = isIosLike;
         const mainBundleFrames = nonInfraFrames.filter(f => /\/(main|index)-[A-Za-z0-9_-]+\.js/.test(f.filename ?? ''));
         if (isTouchOs && mainBundleFrames.length === 1 && nonInfraFrames.length === mainBundleFrames.length) return null;
       }
@@ -430,9 +462,62 @@ function buildSentryInitOptions(): Parameters<SentryNs['init']>[0] {
       if (excType === 'TypeError' && frames.some(f => /sortedTrackListForMenu/.test(f.function ?? ''))) return null;
       // Suppress TypeErrors from anonymous/injected scripts (no real source files or only inline page URL)
       if ((excType === 'TypeError' || /^TypeError:/.test(msg)) && frames.length > 0 && frames.every(f => !f.filename || f.filename === '<anonymous>' || /^blob:/.test(f.filename) || /^https?:\/\/[^/]+\/?$/.test(f.filename))) return null;
+      // Suppress errors thrown by an injected browser-automation harness driving
+      // the page (e.g. Floot's agent). Its selector-resolution helpers throw
+      // `Element not found: <sel>`, `No element found: <sel>`, and
+      // `$pressKey(...) was called with no selector` from an injected
+      // `<anonymous>` script (helperGetStyle et al.), and reference Floot's own
+      // `data-floot-id` attribute. These are generic `Error` (not TypeError, so
+      // the anonymous-script gate above misses them) whose only frames are
+      // `<anonymous>` → hasFirstParty=false. Our bundle never emits these
+      // phrasings (grep-verified across src/ + api/). Gated on !hasFirstParty so
+      // a same-worded first-party error would still surface. The `... found:`
+      // matches REQUIRE the trailing colon+selector, leaving the colon-less
+      // ambiguous `Element not found` (handled by the !hasFirstParty ambiguous
+      // gate below, which additionally demands a confirmed third-party stack)
+      // untouched. WORLDMONITOR-VR/VV/VW/VX/VY/VS/VT/VZ (2026-07-09 Floot agent).
+      // NB: the `called with no selector` regex deliberately omits the leading
+      // "was " — the beforeSend unit-test harness strips TypeScript `as <T>`
+      // assertions with a crude `/as\s+\w+/` that also mangles the English
+      // "was called". Matching from "called" keeps the test's eval'd copy intact.
+      if (!hasFirstParty && (
+        /^(?:Element not found|No element found):/.test(msg)
+        || /\bcalled with no selector\b/.test(msg)
+        || /data-floot-id/.test(msg)
+      )) return null;
       // Suppress parentNode.insertBefore from injected/inline scripts (iOS WKWebView, Apple Mail)
       // Also covers [native code] frames (no filename) produced by WKWebView's forEach wrapper
       if (/parentNode\.insertBefore/.test(msg) && frames.every(f => !f.filename || f.filename === '<anonymous>' || f.filename === '[native code]' || /^blob:/.test(f.filename) || /^https?:\/\/[^/]+\/?$/.test(f.filename))) return null;
+      // Suppress TypeErrors whose ONLY source frames are non-script URLs — the
+      // page document URL itself (a relative path like `/dashboard` or the full
+      // `https://<host>/dashboard`) or any external resource served without a
+      // recognized script extension. Scripts injected into the page's MAIN world
+      // — WKUserScript content scripts on Firefox iOS / other in-app WebViews,
+      // bookmarklets — are attributed by WebKit to the document URL (line 1,
+      // minified fns `o`/`s`/`Or`, with native `insertBefore`/`forEach` frames),
+      // not to a distinct `.js` script URL. Our own shipped code never runs from
+      // such a URL: the app entry is a hashed `/assets/*.js` module chunk (flagged
+      // first-party by firstPartyFile), so a TypeError with zero first-party
+      // frames whose non-infra frames are all non-script URLs cannot originate in
+      // our bundle. The `frames.every(...)` injected-script gate above misses this
+      // because the `[native code]` insertBefore/forEach frames break its
+      // predicate and its page-URL matcher only accepts bare origins, not document
+      // paths (WORLDMONITOR-V8: Firefox iOS 152, `undefined is not an object
+      // (evaluating 's[e]')`, insertBefore in a promiseReactionJob — 6 events / 1
+      // user).
+      //
+      // `isNonScriptUrlFrame` is intentionally broader than "page document": the
+      // `https?://` branch also matches extensionless third-party script URLs
+      // (e.g. `https://js.stripe.com/v3/`). That is still correct to suppress here
+      // — the `!hasFirstParty` guard already proves zero first-party involvement,
+      // so a same-shaped error from a third-party host is equally unactionable.
+      const isNonScriptUrlFrame = (filename: string) =>
+        !/\.(?:m|c)?[jt]sx?(?:[?#]|$)/.test(filename)
+        && (/^\/(?!\/)/.test(filename) || /^https?:\/\//.test(filename));
+      if ((excType === 'TypeError' || /^TypeError:/.test(msg))
+          && !hasFirstParty
+          && nonInfraFrames.length > 0
+          && nonInfraFrames.every(f => isNonScriptUrlFrame(f.filename ?? ''))) return null;
       // Suppress NotFoundError: insertBefore with no usable stack (Chrome 146+ extension DOM interference — stack shows minified bundle but no line/function)
       if (excType === 'NotFoundError' && /insertBefore/.test(msg) && frames.every(f => !f.lineno && !f.function)) return null;
       // Suppress Sentry breadcrumb DOM-measuring crashes (element.offsetWidth on detached DOM)
@@ -457,11 +542,91 @@ function buildSentryInitOptions(): Parameters<SentryNs['init']>[0] {
       // a monkeypatched-`window.fetch` frame on the stack — a genuine API outage
       // (host-suffixed `Failed to fetch (<host>)`, handled above) and any
       // non-extension user are unaffected. The function match is anchored to
-      // exactly `window.fetch` / `fetch` (not a loose `/fetch/`) so an extension
+      // exactly `window.fetch` / `fetch` or the `Function.prototype.apply`
+      // trampoline (`Object.apply` / `apply`) an extension's hook.js uses to
+      // re-invoke the original fetch — NOT a loose `/fetch/` — so an extension
       // frame named `fetchContent` / `prefetch` does NOT swallow a real bare
-      // `Failed to fetch` from our own code (WORLDMONITOR-SG).
+      // `Failed to fetch` from our own code (WORLDMONITOR-SG). The `apply`
+      // trampoline variant is WORLDMONITOR-TZ: a wallet extension's
+      // `injected/hook.js` wraps `window.fetch` and the leaked rejection frame
+      // surfaces as `Object.apply`, not `window.fetch`.
+      // Sentry renders a frame reached through an aliased property as
+      // `<name> [<annotation>]` — an extension that stashes the original fetch
+      // under its own property surfaces as `window.fetch [<annotation>]`. The
+      // anchored match below needs the bare name, so strip one trailing
+      // bracketed annotation first; the meaningful identity is the name BEFORE
+      // the bracket, so a frame merely stored under a fetch-ish alias still
+      // fails the match (WORLDMONITOR-Y8, same Adjust extension as SG above).
+      // NB: deliberately written without spelling out the annotation keyword —
+      // the beforeSend unit-test harness strips `<keyword> <word>` sequences to
+      // drop TypeScript assertions and would mangle a regex that contained it
+      // (same harness trap as the Floot gate above).
+      const bareFrameFunction = (fn: string) => fn.replace(/\s*\[[^\]]*\]$/, '');
       if (/^(?:TypeError: )?Failed to fetch$/.test(msg)
-          && frames.some(f => /^(?:chrome|moz|safari(?:-web)?)-extension:\/\//.test(f.filename ?? '') && /^(?:window\.)?fetch$/i.test(f.function ?? ''))) {
+          && frames.some(f => /^(?:chrome|moz|safari(?:-web)?)-extension:\/\//.test(f.filename ?? '') && /^(?:(?:.*\.)?window\.|(?:window|Object)\.)?(?:fetch|apply)$/i.test(bareFrameFunction(f.function ?? '')))) {
+        return null;
+      }
+      // Bare `Failed to fetch` surfacing through the DebugBear RUM collector's
+      // window.fetch monkeypatch. DebugBear (src/bootstrap/debugbear-rum.ts →
+      // cdn.debugbear.com/<id>.js; Sentry attributes its frames to the script
+      // configured script path) wraps window.fetch to time it, so a
+      // transient network blip on ANY app fetch rejects and its wrapper
+      // re-surfaces the rejection as an unhandled rejection, injecting its own
+      // frames. Without DebugBear the identical failure is zero-frame and already
+      // suppressed above — the collector's frames are the ONLY reason it reaches
+      // here. The `/assets/*.js` frames it carries are `window.fetch` TRAMPOLINES
+      // (Vite code-split chunk names, e.g. panel-storage/widget-store, which do
+      // not themselves fetch — grep-verified), NOT real callers. Suppress only
+      // when a DebugBear collector frame is present AND every non-infra frame is
+      // either that collector or the observed caller-free `window.fetch`/`fetch`
+      // trampolines from panel-storage/widget-store. Other first-party fetch
+      // wrappers (notably runtime.ts) must surface. Mirrors the SG
+      // extension-wrapper gate above; collector identity comes from
+      // DEBUGBEAR_RUM_SCRIPT_SRC via the shared predicate.
+      // WORLDMONITOR-VC (93ev/69u, 2026-07-04+).
+      // The optional `\w{1,3}.` receiver prefix is WORLDMONITOR-VQ: a later Vite
+      // build emits the same trampoline as `Rt.window.fetch` rather than a bare
+      // `window.fetch`, and the anchored match rejected it, so the identical
+      // wrapper class re-surfaced as a new issue. The prefix is bounded to a
+      // minified identifier (≤3 chars) so a real named receiver — e.g.
+      // `apiClient.fetch` — is still read as a genuine caller and surfaces.
+      // WORLDMONITOR-Y4 is the third build-rename of the same wrapper: Vite
+      // emitted one hop of the trampoline as a BARE minified name (`t`) with no
+      // `fetch` in it at all, which no fetch-anchored pattern can match. Bare
+      // names are admitted only at ≤2 chars and only inside these two chunks —
+      // `fetchContent` (WORLDMONITOR-SG) and `apiClient.fetch` both stay above
+      // that bound and still surface, which their regression tests assert. What
+      // keeps the tolerance honest is that neither module backing these chunks
+      // issues a fetch of its own, so a bare minified frame in them cannot be
+      // the real caller; tests/debugbear-trampoline-chunks.test.mjs fails if
+      // either module ever gains one, rather than letting the gate rot silently.
+      // WORLDMONITOR-Y4 recurrence is the FOURTH build-rename: a later Vite build
+      // emitted one panel-storage hop with no function name at all, and `''`
+      // matched neither pattern above, so a single nameless frame defeated the
+      // `.every()` and the whole class re-surfaced. Measured 2026-08-13: all 14
+      // events before the bare-name deploy are suppressed by it, all 14 after it
+      // surfaced, every one blocked by exactly that `fn: null` panel-storage frame.
+      // An empty name is admitted on the same bound as the bare name — only inside
+      // the two chunks whose modules issue no fetch of their own — so it cannot
+      // hide a real caller; `fetchContent` and `apiClient.fetch` still surface.
+      // The RUNTIME value of that anonymous hop is '?', not '' (WORLDMONITOR-Z6):
+      // @sentry/core stamps every parsed frame with `function || UNKNOWN_FUNCTION`
+      // — literally '?' — before beforeSend runs (node_modules/@sentry/core/
+      // build/cjs/utils/stacktrace.js:115). Sentry INGEST then displays '?' as
+      // a null function, so a replay or fixture built from API events tests ''
+      // and passes while production tests '?' and fails — which is exactly how
+      // the ''-only tolerance shipped and Z6 kept firing from builds that
+      // contained it. '' stays admitted (other SDK paths/versions may omit the
+      // stamp); both are bounded by the same fetch-free-chunk invariant.
+      const isTrampolineFrameFunction = (fn: string) =>
+        /^(?:\w{1,3}\.)?(?:window\.)?fetch$/.test(fn) || /^\w{1,2}$/.test(fn)
+        || fn === '' || fn === '?';
+      if (/^(?:TypeError: )?Failed to fetch$/.test(msg)
+          && frames.some(f => isDebugBearRumScriptFrame(f.filename ?? ''))
+          && nonInfraFrames.every(f =>
+            isDebugBearRumScriptFrame(f.filename ?? '')
+            || (/\/assets\/(?:panel-storage|widget-store)-[A-Za-z0-9_-]+\.js/.test(f.filename ?? '')
+              && isTrampolineFrameFunction(f.function ?? '')))) {
         return null;
       }
       // Suppress Sentry SDK DOM breadcrumb null-access on document.activeElement/contains.
@@ -470,6 +635,14 @@ function buildSentryInitOptions(): Parameters<SentryNs['init']>[0] {
       if (!hasFirstParty && /Cannot read properties of null \(reading 'contains'\)|null is not an object \(evaluating '\w+\.contains'\)/.test(msg) && frames.some(f => /\/sentry-[A-Za-z0-9_-]+\.js/.test(f.filename ?? ''))) return null;
       // Suppress Convex WS onmessage JSON.parse truncation (intermittent WS frame splits on Ping/Updated control messages)
       if (excType === 'SyntaxError' && /is not valid JSON/.test(msg) && !hasFirstParty && frames.some(f => /onmessage/.test(f.function ?? ''))) return null;
+      // Suppress SnapTube (Android video-downloader in-app WebView) JS-bridge JSON.parse
+      // noise: its injected bridge parses its own `undefined` message payload inside a
+      // setTimeout our SDK instruments, so only vendor sentry-*.js + `<anonymous>` bridge
+      // frames appear. `/SnapTube/` in ignoreErrors already covers the variants that name
+      // the bridge in the MESSAGE; this closes the case where the attribution exists only
+      // in a frame function. Double-gated on !hasFirstParty AND the named bridge frame so a
+      // genuine first-party `JSON.parse(undefined)` still surfaces (WORLDMONITOR-RA).
+      if (excType === 'SyntaxError' && /is not valid JSON/.test(msg) && !hasFirstParty && frames.some(f => /^SnapTube\./.test(f.function ?? ''))) return null;
       // Suppress errors originating from UV proxy (Ultraviolet service worker)
       if (frames.some(f => /\/uv\/service\//.test(f.filename ?? '') || /uv\.handler/.test(f.filename ?? ''))) return null;
       // Suppress Greasemonkey/Tampermonkey userscript errors (x-plugin-script, stay-userscript.html)
@@ -486,6 +659,25 @@ function buildSentryInitOptions(): Parameters<SentryNs['init']>[0] {
       // pattern above) so an unrelated exception with a FireglassUtils frame
       // isn't silently dropped (WORLDMONITOR-MK).
       if (excType === 'RangeError' && frames.some(f => /FireglassUtils/.test(f.function ?? ''))) return null;
+      // `Maximum call stack size exceeded` with a COMPLETELY empty stack, only on
+      // iOS. A blown stack is exactly the case where the SDK cannot collect
+      // frames, so zero frames alone proves nothing — the platform census is what
+      // does. WORLDMONITOR-WK re-censused 2026-08-09 at 44 events / 37 users: 100%
+      // iOS, 100% zero-frame RangeError, overwhelmingly the Google app's in-app
+      // WebView; zero desktop, zero Android. (It reached 44 because this gate read
+      // the ingest-only `contexts.os` and could never fire — see platform-ua.ts. The
+      // census below is why the platform half is load-bearing, not why it was dead.)
+      // Our own bundle is the same code on
+      // every platform, so a genuine first-party recursion cannot be confined to
+      // one iOS WebView family — these are the host app's injected scripts
+      // recursing (the Fireglass gate above is the same class, caught by name).
+      // Triple-gated: any frame at all, any first-party frame, or any non-iOS OS
+      // and a real recursion regression still surfaces.
+      if (excType === 'RangeError'
+          && frames.length === 0
+          && !hasFirstParty
+          && /^Maximum call stack size exceeded\.?$/.test(msg)
+          && isIosLike) return null;
       // Suppress Chrome Mobile WebView 105+ Request constructor quirk ONLY when
       // the Dodo checkout lazy chunk is in the stack (WORLDMONITOR-MH). The
       // exact message is unique to the Fetch § Request() duplex requirement, but
@@ -630,6 +822,27 @@ function buildSentryInitOptions(): Parameters<SentryNs['init']>[0] {
           // safety as the `Failed to fetch` / `signal timed out` blocks above
           // (WORLDMONITOR-RF).
           || /^(?:SyntaxError: )?Unexpected EOF$/.test(msg)
+          // `Unexpected token '<'` with zero captured frames = HTML served
+          // where JS was expected: a stale hashed chunk after a deploy (the
+          // SPA index.html fallback starts with `<!DOCTYPE html>`), or a
+          // captive-portal / proxy / ISP HTML interstitial intercepting a
+          // `<script>` / dynamic-import fetch. The `<` is dispositive — our
+          // already-parsed, build-time-validated first-party bundle cannot
+          // emit a parse error on its own source, and a genuine first-party
+          // SyntaxError carries a source-mapped .ts frame (hasFirstParty →
+          // preserved). The `hasAnyStack`-gated `Unexpected token/keyword`
+          // gate below misses this zero-frame variant. `(?:SyntaxError: )?`
+          // mirrors the EOF gate above: some engines embed the type in the
+          // `value` field (WORLDMONITOR-TY).
+          || /^(?:SyntaxError: )?Unexpected token '<'/.test(msg)
+          // Bare `Unexpected token '<keyword>'` with zero captured frames on ancient
+          // Android WebView (Chrome 98) — injected bridge/extension script or a
+          // browser-internal parse failure, not our already-parsed bundle. A genuine
+          // first-party SyntaxError carries a source-mapped .ts frame or an owned
+          // hashed-chunk URL in the message (handled above). The `hasAnyStack`-gated
+          // token gate below misses this zero-frame variant (WORLDMONITOR-??:
+          // Unexpected token 'else' / 'for', 2026-07-18).
+          || /^(?:SyntaxError: )?Unexpected token '(?:else|for)'$/.test(msg)
           // Firefox's wording for a failed `fetch()` — the engine-emitted
           // equivalent of Chrome's bare `Failed to fetch` (above) and Safari's
           // `Load failed`. Surfaces via `onunhandledrejection` with zero captured
@@ -653,6 +866,22 @@ function buildSentryInitOptions(): Parameters<SentryNs['init']>[0] {
           // This is the WebKit phrasing; the V8 `reading 'postMessage'` variant is
           // already suppressed via the ignoreErrors entry above.
           || /null is not an object \(evaluating '[^']*\.postMessage'\)/.test(msg)
+          // Chrome composes `Failed to execute 'appendChild' on 'Node': <parse
+          // error>` when a script element is inserted and its source fails to
+          // parse synchronously. The DOM-API prefix means SOME caller passed
+          // unparseable script text — and we do have first-party callers that
+          // append third-party scripts (analytics.ts → abacus, debugbear-rum.ts,
+          // clerk.ts, LiveNewsPanel.ts embeds). Those keep a source-mapped .ts
+          // frame, so `!hasFirstParty` is what separates them from an injected
+          // page script inserting its own broken source with only `<anonymous>`
+          // frames. This supersedes the ungated `/appendChild.*Unexpected token/`
+          // ignoreErrors entry, which both missed the `Unexpected identifier`
+          // phrasing and — having no access to frames — would have swallowed a
+          // parse failure attributable to one of those first-party loaders
+          // (WORLDMONITOR-YW: Chrome 150 on Chrome OS, two `<anonymous>:1`
+          // frames). Left deliberately phrasing-agnostic after `Unexpected ` so
+          // every engine's token/identifier/keyword/EOF wording is covered.
+          || /appendChild.*Unexpected /.test(msg)
         )
       ) return null;
       if (hasAnyStack && !hasFirstParty && (

@@ -5,7 +5,15 @@
  * Supports an optional 3D globe mode (globe.gl) selectable from Settings.
  */
 import { isMobileDevice } from '@/utils';
-import type { MapComponent } from './Map';
+import { markLcpDebug } from '@/utils/lcp-debug';
+import {
+  isLayerToggleAllowed,
+  isLayerEntitled,
+  sanitizeLockedLayers,
+  shouldSanitizeLockedLayers,
+} from '@/config/map-layer-definitions';
+import { isProTierResolved } from '@/services/widget-store';
+import type { MapComponent, MapComponentOptions } from './Map';
 import type { DeckGLMap, DeckMapView, CountryClickPayload } from './DeckGLMap';
 import type { GlobeMap } from './GlobeMap';
 import type {
@@ -51,6 +59,8 @@ import type { AcledConflictEvent } from '@/generated/client/worldmonitor/conflic
 import type { DiseaseOutbreakItem } from '@/services/disease-outbreaks';
 import type { CommercialVesselReport } from '@/services/commercial-vessels';
 import type { GetChokepointStatusResponse } from '@/services/supply-chain';
+import type { ChinaCorridorControlTower } from '../../shared/china-corridor-control-towers';
+import { projectChinaCorridorOverlay } from './map/china-corridor-overlay';
 import type { ScenarioVisualState, ScenarioResult } from '@/config/scenario-templates';
 import { getAuthState } from '@/services/auth-state';
 import { hasPremiumAccess } from '@/services/panel-gating';
@@ -62,10 +72,11 @@ export type TimeRange = '1h' | '6h' | '24h' | '48h' | '7d' | 'all';
 export type MapView = 'global' | 'america' | 'mena' | 'eu' | 'asia' | 'latam' | 'africa' | 'oceania';
 
 type RendererKind = 'svg' | 'deck' | 'globe';
-type PendingCenter = { lat: number; lon: number; zoom?: number };
+type PendingCenter = { lat: number; lon: number; zoom?: number; actionToken?: number };
 type PendingViewportAction =
-  | { type: 'view'; view: MapView; zoom?: number }
-  | { type: 'zoom'; zoom: number };
+  | { type: 'view'; view: MapView; zoom?: number; actionToken: number }
+  | { type: 'zoom'; zoom: number; actionToken: number }
+  | { type: 'center'; lat: number; lon: number; zoom?: number; actionToken: number };
 
 let mapLibreCssPromise: Promise<unknown> | null = null;
 
@@ -104,6 +115,23 @@ export interface MapContainerState {
 
 export interface MapContainerOptions {
   chrome?: boolean;
+  isFreeTierFallbackActive?: () => boolean;
+}
+
+export type ViewportTransitionFailureReason =
+  | 'viewport_superseded'
+  | 'renderer_changed'
+  | 'viewport_interrupted';
+
+export class ViewportTransitionError extends Error {
+  public constructor(public readonly reason: ViewportTransitionFailureReason) {
+    super(reason === 'viewport_superseded'
+      ? 'Map viewport transition was superseded.'
+      : reason === 'renderer_changed'
+        ? 'Map renderer changed during the viewport transition.'
+        : 'Map viewport transition was interrupted.');
+    this.name = 'ViewportTransitionError';
+  }
 }
 
 interface TechEventMarker {
@@ -138,14 +166,25 @@ export class MapContainer {
   private useDeckGL: boolean;
   private useGlobe: boolean;
   private readonly chrome: boolean;
+  private readonly svgLayerToggleGuard: NonNullable<MapComponentOptions['canToggleLayer']>;
+  private readonly isFreeTierFallbackActive: (() => boolean) | null;
   private isResizingInternal = false;
   private resizeObserver: ResizeObserver | null = null;
   private rendererDemandCleanup: (() => void) | null = null;
   private globeInitToken = 0;
   private rendererInitToken = 0;
+  private viewportActionToken = 0;
+  private rendererReady = false;
+  private rendererReadyWaiters = new Set<{
+    resolve: () => void;
+    reject: (error: Error) => void;
+  }>();
+  private rendererDemandRequested = false;
+  private releaseRendererDemand: (() => void) | null = null;
   private destroyed = false;
   private pendingCenter: PendingCenter | null = null;
   private pendingViewportActions: PendingViewportAction[] = [];
+  private pendingChokepointOpen: string | null = null;
   private hiddenLayerToggles = new Set<keyof MapLayers>();
   private layerLoadingState = new Map<keyof MapLayers, boolean>();
   private layerReadyState = new Map<keyof MapLayers, boolean>();
@@ -160,6 +199,7 @@ export class MapContainer {
   private cachedOnHotspotClicked: ((hotspot: Hotspot) => void) | null = null;
   private cachedOnAircraftPositionsUpdate: ((positions: PositionSample[]) => void) | null = null;
   private cachedOnMapContextMenu: ((payload: { lat: number; lon: number; screenX: number; screenY: number; countryCode?: string; countryName?: string }) => void) | null = null;
+  private cachedOnChinaCorridorRendererCapabilityChange: ((supported: boolean) => void) | null = null;
 
   // ─── Data cache (survives map mode switches) ───────────────────────────────
   private cachedEarthquakes: Earthquake[] | null = null;
@@ -209,11 +249,18 @@ export class MapContainer {
   private cachedTrafficAnomalies: ProtoTrafficAnomaly[] | null = null;
   private cachedDdosLocations: DdosLocationHit[] | null = null;
   private cachedChokepointData: GetChokepointStatusResponse | null | undefined;
+  private cachedChinaCorridorSelection: ChinaCorridorControlTower | null = null;
 
   constructor(container: HTMLElement, initialState: MapContainerState, preferGlobe = false, options: MapContainerOptions = {}) {
     this.container = container;
     this.initialState = initialState;
     this.chrome = options.chrome ?? true;
+    this.svgLayerToggleGuard = (layer, currentlyEnabled) => isLayerToggleAllowed(
+      layer,
+      currentlyEnabled === true,
+      hasPremiumAccess(getAuthState()),
+    );
+    this.isFreeTierFallbackActive = options.isFreeTierFallbackActive ?? null;
     this.isMobile = isMobileDevice();
     this.useGlobe = preferGlobe && this.hasGlobeSupport();
 
@@ -278,6 +325,7 @@ export class MapContainer {
   }
 
   private showRendererShell(kind: RendererKind): void {
+    markLcpDebug('wm:map:shell-shown', { kind });
     this.container.classList.remove('deckgl-mode', 'globe-mode', 'svg-mode');
     this.container.classList.add('map-renderer-shell');
     this.container.dataset.mapRendererPending = kind;
@@ -290,6 +338,7 @@ export class MapContainer {
   }
 
   private prepareRendererDom(modeClass: 'svg-mode' | 'deckgl-mode' | 'globe-mode'): void {
+    this.rendererReady = false;
     this.container.classList.remove('map-renderer-shell', 'deckgl-mode', 'globe-mode', 'svg-mode');
     delete this.container.dataset.mapRendererPending;
     this.container.removeAttribute('aria-busy');
@@ -311,6 +360,56 @@ export class MapContainer {
     return Boolean(this.globeMap || this.deckGLMap || this.svgMap);
   }
 
+  private isChokepointRendererReady(): boolean {
+    return this.rendererReady && this.hasActiveRenderer();
+  }
+
+  private isViewportRendererReady(): boolean {
+    return this.rendererReady && this.hasActiveRenderer();
+  }
+
+  private replayPendingViewportActions(): void {
+    const pendingViewportActions = this.pendingViewportActions.splice(0);
+    if (this.pendingCenter) {
+      pendingViewportActions.push({
+        type: 'center',
+        ...this.pendingCenter,
+        actionToken: this.pendingCenter.actionToken ?? -1,
+      });
+      this.pendingCenter = null;
+    }
+    pendingViewportActions.sort((left, right) => left.actionToken - right.actionToken);
+    for (const action of pendingViewportActions) {
+      if (action.type === 'view') this.applyView(action.view, action.zoom);
+      else if (action.type === 'zoom') this.applyZoom(action.zoom);
+      else this.applyCenter(action.lat, action.lon, action.zoom);
+    }
+  }
+
+  private markRendererReady(token: number): void {
+    // Renderer initialization can overlap a runtime mode switch. Only the
+    // currently selected generation may publish readiness; otherwise an old
+    // async renderer could wake callers that are waiting on its replacement.
+    if (!this.isCurrentRendererInit(token)) return;
+    this.rendererReady = true;
+    this.rendererDemandRequested = false;
+    this.releaseRendererDemand = null;
+    // Replay viewport commands before resolving readiness so callers waiting to
+    // observe settlement attach to the transition that was actually started.
+    this.replayPendingViewportActions();
+    this.replayPendingChokepointOpen();
+    const waiters = Array.from(this.rendererReadyWaiters);
+    this.rendererReadyWaiters.clear();
+    for (const waiter of waiters) waiter.resolve();
+  }
+
+  private replayPendingChokepointOpen(): void {
+    if (this.pendingChokepointOpen === null) return;
+    const pendingChokepointOpen = this.pendingChokepointOpen;
+    this.pendingChokepointOpen = null;
+    this.openChokepoint(pendingChokepointOpen);
+  }
+
   private startResizeObserver(): void {
     if (this.resizeObserver || typeof ResizeObserver === 'undefined') return;
     this.resizeObserver = new ResizeObserver(() => {
@@ -322,6 +421,10 @@ export class MapContainer {
 
   private waitForDeckRendererDemand(token: number): Promise<boolean> {
     if (typeof window === 'undefined') return Promise.resolve(true);
+    if (this.rendererDemandRequested) {
+      this.rendererDemandRequested = false;
+      return Promise.resolve(true);
+    }
 
     this.rendererDemandCleanup?.();
     this.rendererDemandCleanup = null;
@@ -363,6 +466,7 @@ export class MapContainer {
         this.container.removeEventListener('touchstart', finishFromSignal);
         this.container.removeEventListener('keydown', finishFromSignal);
         if (this.rendererDemandCleanup === cancelDemand) this.rendererDemandCleanup = null;
+        if (this.releaseRendererDemand === finishIfCurrent) this.releaseRendererDemand = null;
       };
 
       const settle = (shouldLoadDeck: boolean): void => {
@@ -373,6 +477,8 @@ export class MapContainer {
       };
 
       const finish = (): void => {
+        this.rendererDemandRequested = false;
+        markLcpDebug('wm:map:renderer-demand', { kind: 'deck' });
         settle(true);
       };
 
@@ -417,6 +523,7 @@ export class MapContainer {
 
       cancelDemand = cancel;
       this.rendererDemandCleanup = cancelDemand;
+      this.releaseRendererDemand = finishIfCurrent;
       this.container.addEventListener('pointerdown', finishFromSignal, { once: true, passive: true });
       this.container.addEventListener('wheel', finishFromSignal, { once: true, passive: true });
       this.container.addEventListener('touchstart', finishFromSignal, { once: true, passive: true });
@@ -449,6 +556,7 @@ export class MapContainer {
 
   private async initSvgMap(logMessage: string, token: number): Promise<void> {
     console.log(logMessage);
+    markLcpDebug('wm:map:svg-init-start');
     this.useDeckGL = false;
     this.deckGLMap = null;
     this.sanitizeNonDeckLayers();
@@ -457,13 +565,20 @@ export class MapContainer {
     this.prepareRendererDom('svg-mode');
     // DeckGLMap mutates DOM early during construction. If initialization throws,
     // clear partial WebGL nodes before creating the SVG fallback.
-    this.svgMap = new MapComponent(this.container, this.initialState, { chrome: this.chrome, isMobile: this.isMobile });
+    this.svgMap = new MapComponent(this.container, this.initialState, {
+      chrome: this.chrome,
+      isMobile: this.isMobile,
+      canToggleLayer: this.svgLayerToggleGuard,
+    });
     this.rehydrateActiveMap();
+    this.markRendererReady(token);
+    markLcpDebug('wm:map:svg-ready');
   }
 
   private async createGlobeMap(rendererToken: number): Promise<void> {
     const globeToken = ++this.globeInitToken;
     try {
+      markLcpDebug('wm:map:globe-init-start');
       const { GlobeMap } = await import('./GlobeMap');
       if (!this.isCurrentRendererInit(rendererToken)) return;
       this.prepareRendererDom('globe-mode');
@@ -472,6 +587,11 @@ export class MapContainer {
         chrome: this.chrome,
       });
       this.rehydrateActiveMap();
+      void this.globeMap.whenReady().then(() => {
+        if (!this.isCurrentRendererInit(rendererToken) || !this.useGlobe) return;
+        this.markRendererReady(rendererToken);
+        markLcpDebug('wm:map:globe-ready');
+      }).catch(() => {});
     } catch (error) {
       this.handleGlobeInitFailure(globeToken, error);
     }
@@ -492,6 +612,7 @@ export class MapContainer {
   private async createDeckGLMap(token: number): Promise<void> {
     console.log('[MapContainer] Initializing deck.gl map (desktop mode)');
     try {
+      markLcpDebug('wm:map:deck-init-start');
       await loadMapLibreCss();
       const { DeckGLMap } = await import('./DeckGLMap');
       if (!this.isCurrentRendererInit(token)) return;
@@ -506,6 +627,8 @@ export class MapContainer {
       // SVG, instead of becoming an unhandled rejection behind a blank map.
       await this.deckGLMap.whenReady();
       if (!this.isCurrentRendererInit(token)) return;
+      this.markRendererReady(token);
+      markLcpDebug('wm:map:deck-ready');
     } catch (error) {
       if (!this.isCurrentRendererInit(token)) return;
       console.warn('[MapContainer] DeckGL initialization failed, falling back to SVG map', error);
@@ -519,6 +642,7 @@ export class MapContainer {
 
   private async init(): Promise<void> {
     const token = ++this.rendererInitToken;
+    this.rendererReady = false;
     this.showRendererShell(this.getPendingRendererKind());
     this.startResizeObserver();
     // requestAnimationFrame is paused while the tab is hidden, so the heavy
@@ -526,6 +650,7 @@ export class MapContainer {
     // the tab becomes visible — the lightweight shell is shown until then.
     await afterFirstPaint();
     if (!this.isCurrentRendererInit(token)) return;
+    markLcpDebug('wm:map:after-first-paint');
 
     if (this.useGlobe) {
       console.log('[MapContainer] Initializing 3D globe (globe.gl mode)');
@@ -641,6 +766,10 @@ export class MapContainer {
     if (this.cachedTrafficAnomalies) this.setTrafficAnomalies(this.cachedTrafficAnomalies);
     if (this.cachedDdosLocations) this.setDdosLocations(this.cachedDdosLocations);
     if (this.cachedChokepointData !== undefined) this.setChokepointData(this.cachedChokepointData);
+    if (this.cachedChinaCorridorSelection) {
+      const supported = this.applyChinaCorridorSelection(this.cachedChinaCorridorSelection);
+      this.cachedOnChinaCorridorRendererCapabilityChange?.(supported);
+    }
     if (this.cachedWebcams) {
       if (this.useGlobe) this.globeMap?.setWebcams(this.cachedWebcams);
       else if (this.useDeckGL) this.deckGLMap?.setWebcams(this.cachedWebcams);
@@ -649,16 +778,6 @@ export class MapContainer {
     for (const [layer, loading] of this.layerLoadingState) this.setLayerLoading(layer, loading);
     for (const [layer, hasData] of this.layerReadyState) this.setLayerReady(layer, hasData);
     if (this.cachedScenarioState !== undefined) this.applyScenarioState(this.cachedScenarioState);
-    const pendingViewportActions = this.pendingViewportActions.splice(0);
-    for (const action of pendingViewportActions) {
-      if (action.type === 'view') this.setView(action.view, action.zoom);
-      else this.setZoom(action.zoom);
-    }
-    if (this.pendingCenter) {
-      const pendingCenter = this.pendingCenter;
-      this.pendingCenter = null;
-      this.setCenter(pendingCenter.lat, pendingCenter.lon, pendingCenter.zoom);
-    }
     for (const layer of this.hiddenLayerToggles) this.hideLayerToggle(layer);
   }
 
@@ -668,6 +787,42 @@ export class MapContainer {
 
   public isDeckGLActive(): boolean {
     return this.useDeckGL;
+  }
+
+  /** Resolves once the currently selected concrete renderer can accept commands. */
+  public whenRendererReady(): Promise<void> {
+    if (this.rendererReady && this.hasActiveRenderer()) return Promise.resolve();
+    if (this.destroyed) return Promise.reject(new Error('Map renderer is no longer available.'));
+    this.rendererDemandRequested = true;
+    this.releaseRendererDemand?.();
+    return new Promise((resolve, reject) => {
+      this.rendererReadyWaiters.add({ resolve, reject });
+    });
+  }
+
+  /** Resolves after the current programmatic viewport transition is visible. */
+  public async whenViewportSettled(viewportActionToken = this.viewportActionToken): Promise<void> {
+    const rendererInitToken = this.rendererInitToken;
+    await this.whenRendererReady();
+    if (viewportActionToken !== this.viewportActionToken) {
+      throw new ViewportTransitionError('viewport_superseded');
+    }
+    let completed = true;
+    if (this.useGlobe) {
+      completed = await this.globeMap?.whenViewportSettled() ?? false;
+    } else if (this.useDeckGL) {
+      completed = await this.deckGLMap?.whenViewportSettled() ?? false;
+    }
+    // SVG viewport mutations are synchronous.
+    if (viewportActionToken !== this.viewportActionToken) {
+      throw new ViewportTransitionError('viewport_superseded');
+    }
+    if (rendererInitToken !== this.rendererInitToken) {
+      throw new ViewportTransitionError('renderer_changed');
+    }
+    if (!completed) {
+      throw new ViewportTransitionError('viewport_interrupted');
+    }
   }
 
   public supportsLiveConflictEvents(): boolean {
@@ -712,34 +867,51 @@ export class MapContainer {
     if (this.useDeckGL) { this.deckGLMap?.setIsResizing(isResizing); } else { this.svgMap?.setIsResizing(isResizing); }
   }
 
-  public setView(view: MapView, zoom?: number): void {
+  public setView(view: MapView, zoom?: number): number {
+    const viewportActionToken = ++this.viewportActionToken;
     this.initialState = zoom == null
       ? { ...this.initialState, view }
       : { ...this.initialState, view, zoom };
-    if (!this.hasActiveRenderer()) {
-      this.pendingViewportActions.push({ type: 'view', view, zoom });
-      return;
+    if (!this.isViewportRendererReady()) {
+      this.pendingViewportActions.push({ type: 'view', view, zoom, actionToken: viewportActionToken });
+      return viewportActionToken;
     }
+    this.applyView(view, zoom);
+    return viewportActionToken;
+  }
+
+  private applyView(view: MapView, zoom?: number): void {
     if (this.useGlobe) { this.globeMap?.setView(view, zoom); return; }
     if (this.useDeckGL) { this.deckGLMap?.setView(view as DeckMapView, zoom); } else { this.svgMap?.setView(view, zoom); }
   }
 
   public setZoom(zoom: number): void {
+    const viewportActionToken = ++this.viewportActionToken;
     this.initialState = { ...this.initialState, zoom };
-    if (!this.hasActiveRenderer()) {
-      this.pendingViewportActions.push({ type: 'zoom', zoom });
+    if (!this.isViewportRendererReady()) {
+      this.pendingViewportActions.push({ type: 'zoom', zoom, actionToken: viewportActionToken });
       return;
     }
+    this.applyZoom(zoom);
+  }
+
+  private applyZoom(zoom: number): void {
     if (this.useGlobe) { this.globeMap?.setZoom(zoom); return; }
     if (this.useDeckGL) { this.deckGLMap?.setZoom(zoom); } else { this.svgMap?.setZoom(zoom); }
   }
 
-  public setCenter(lat: number, lon: number, zoom?: number): void {
-    if (!this.hasActiveRenderer()) {
-      this.pendingCenter = { lat, lon, zoom };
+  public setCenter(lat: number, lon: number, zoom?: number): number {
+    const viewportActionToken = ++this.viewportActionToken;
+    if (!this.isViewportRendererReady()) {
+      this.pendingCenter = { lat, lon, zoom, actionToken: viewportActionToken };
       if (zoom != null) this.initialState = { ...this.initialState, zoom };
-      return;
+      return viewportActionToken;
     }
+    this.applyCenter(lat, lon, zoom);
+    return viewportActionToken;
+  }
+
+  private applyCenter(lat: number, lon: number, zoom?: number): void {
     if (this.useGlobe) { this.globeMap?.setCenter(lat, lon, zoom); return; }
     if (this.useDeckGL) {
       this.deckGLMap?.setCenter(lat, lon, zoom);
@@ -772,7 +944,16 @@ export class MapContainer {
   }
 
   public setLayers(layers: MapLayers): void {
-    const sanitized = !this.useDeckGL && layers.resilienceScore ? { ...layers, resilienceScore: false } : layers;
+    // Strip resilience on non-DeckGL, then locked premium layers for settled free users (#6045).
+    // Wait for isProTierResolved so Pro users don't lose resilienceScore during Clerk/Convex boot.
+    let sanitized = !this.useDeckGL && layers.resilienceScore ? { ...layers, resilienceScore: false } : layers;
+    if (shouldSanitizeLockedLayers(
+      hasPremiumAccess(getAuthState()),
+      isProTierResolved(),
+      this.isFreeTierFallbackActive?.() === true,
+    )) {
+      sanitized = sanitizeLockedLayers(sanitized, false);
+    }
     this.initialState = { ...this.initialState, layers: sanitized };
     if (this.useGlobe) { this.globeMap?.setLayers(sanitized); return; }
     if (this.useDeckGL) { this.deckGLMap?.setLayers(sanitized); } else { this.svgMap?.setLayers(sanitized); }
@@ -1063,6 +1244,31 @@ export class MapContainer {
     this.svgMap?.setChokepointData(data);
   }
 
+  private applyChinaCorridorSelection(corridor: ChinaCorridorControlTower): boolean {
+    if (this.useDeckGL) {
+      this.deckGLMap?.setChinaCorridorSelection(corridor);
+      return true;
+    }
+    const { center, bounds } = projectChinaCorridorOverlay(corridor);
+    const span = Math.max(bounds[2] - bounds[0], bounds[3] - bounds[1]);
+    this.setCenter(center.lat, center.lon, span > 25 ? 3 : span > 8 ? 4 : 5);
+    return false;
+  }
+
+  public setChinaCorridorSelection(
+    corridor: ChinaCorridorControlTower,
+  ): boolean | undefined {
+    this.cachedChinaCorridorSelection = corridor;
+    if (!this.hasActiveRenderer()) return undefined;
+    return this.applyChinaCorridorSelection(corridor);
+  }
+
+  public setOnChinaCorridorRendererCapabilityChange(
+    callback: (supported: boolean) => void,
+  ): void {
+    this.cachedOnChinaCorridorRendererCapabilityChange = callback;
+  }
+
   public setCIIScores(scores: CIIScore[]): void {
     this.cachedCIIScores = scores;
     if (this.useGlobe) { this.globeMap?.setCIIScores(scores); return; }
@@ -1257,6 +1463,8 @@ export class MapContainer {
   // Layer enable/disable and trigger methods
   public enableLayer(layer: keyof MapLayers): void {
     if (layer === 'resilienceScore' && !this.useDeckGL) return;
+    // #6045 — don't stamp initialState or enable locked premium layers for free users.
+    if (!isLayerEntitled(layer, hasPremiumAccess(getAuthState()))) return;
     this.initialState = {
       ...this.initialState,
       layers: { ...this.initialState.layers, [layer]: true },
@@ -1331,6 +1539,23 @@ export class MapContainer {
       this.deckGLMap?.triggerIrradiatorClick(id);
     } else {
       this.svgMap?.triggerIrradiatorClick(id);
+    }
+  }
+
+  // Pan/rotate to a chokepoint and open its waterway popup. Unlike the trigger*
+  // clicks above, globe is a real target here (it pans the point to front-centre).
+  public openChokepoint(id: string): void {
+    if (!this.isChokepointRendererReady()) {
+      this.pendingChokepointOpen = id;
+      return;
+    }
+    this.pendingChokepointOpen = null;
+    if (this.useGlobe) {
+      this.globeMap?.openChokepoint(id);
+    } else if (this.useDeckGL) {
+      this.deckGLMap?.openChokepoint(id);
+    } else {
+      this.svgMap?.openChokepoint(id);
     }
   }
 
@@ -1458,6 +1683,13 @@ export class MapContainer {
 
   public destroy(): void {
     this.destroyed = true;
+    this.rendererReady = false;
+    const rendererReadyWaiters = Array.from(this.rendererReadyWaiters);
+    this.rendererReadyWaiters.clear();
+    for (const waiter of rendererReadyWaiters) {
+      waiter.reject(new Error('Map renderer is no longer available.'));
+    }
+    this.releaseRendererDemand = null;
     this.resizeObserver?.disconnect();
     this.rendererDemandCleanup?.();
     this.rendererDemandCleanup = null;
@@ -1477,6 +1709,7 @@ export class MapContainer {
     this.cachedOnHotspotClicked = null;
     this.cachedOnAircraftPositionsUpdate = null;
     this.cachedOnMapContextMenu = null;
+    this.cachedOnChinaCorridorRendererCapabilityChange = null;
     this.cachedEarthquakes = null;
     this.cachedConflictEvents = null;
     this.cachedWeatherAlerts = null;
@@ -1520,8 +1753,10 @@ export class MapContainer {
     this.cachedTrafficAnomalies = null;
     this.cachedDdosLocations = null;
     this.cachedChokepointData = undefined;
+    this.cachedChinaCorridorSelection = null;
     this.pendingCenter = null;
     this.pendingViewportActions = [];
+    this.pendingChokepointOpen = null;
     this.hiddenLayerToggles.clear();
     this.layerLoadingState.clear();
     this.layerReadyState.clear();

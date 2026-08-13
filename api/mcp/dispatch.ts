@@ -1,23 +1,33 @@
-// @ts-expect-error — JS module, no declaration file
-import { readJsonFromUpstash } from '../_upstash-json.js';
+import { readExistsFlags, readJsonFromUpstash, redisPipeline } from '../_upstash-json.js';
 // @ts-expect-error — JS module, no declaration file
 import { captureSilentError } from '../_sentry-edge.js';
+import { secondsUntilUtcMidnight } from '../../server/_shared/pro-mcp-token';
+import { getMcpBillingVerificationDenial } from './auth';
+import { BillingDenialError } from './billing-denial';
 import {
-  PRO_DAILY_QUOTA_LIMIT,
-  secondsUntilUtcMidnight,
-} from '../../server/_shared/pro-mcp-token';
+  BothSourcesFailedError,
+  createMcpToolExecutionContext,
+  downstreamErrorTags,
+} from './downstream';
+import { mcpErrorFingerprint } from './error-fingerprint';
 import { argBool, summarizeData } from './filters';
 import { evaluateFreshness } from './freshness';
 import { applyJmespath } from './jmespath';
 import { reserveQuota } from './quota';
 import { TOOL_REGISTRY } from './registry/index';
-import { rpcError, rpcOk } from './rpc';
+import { rpcError, rpcOk, withMcpNoStore } from './rpc';
+import { McpSourceUnavailableError } from './source-unavailable';
 import {
   emitTelemetry,
   principalIdForLog,
   telemetryEnabled,
 } from './telemetry';
-import type { CacheToolDef, McpAuthContext, McpHandlerDeps } from './types';
+import type {
+  CacheToolDef,
+  McpAuthContext,
+  McpHandlerDeps,
+  McpToolExecutionContext,
+} from './types';
 import { utf8ByteLength } from './utils';
 
 // ---------------------------------------------------------------------------
@@ -30,19 +40,81 @@ import { utf8ByteLength } from './utils';
 export async function executeTool(
   tool: CacheToolDef,
   params: Record<string, unknown> = {},
-): Promise<{ cached_at: string | null; stale: boolean; data: Record<string, unknown> }> {
+  now?: number,
+): Promise<{
+  cached_at: string | null;
+  stale: boolean;
+  activationUnknown?: true;
+  contentFreshnessPendingUntil?: string;
+  data: Record<string, unknown>;
+}> {
   const reads = tool._cacheKeys.map(k => readJsonFromUpstash(k));
   const freshnessChecks = tool._freshnessChecks?.length
     ? tool._freshnessChecks
     : [{ key: tool._seedMetaKey, maxStaleMin: tool._maxStaleMin }];
   const metaReads = freshnessChecks.map((check) => readJsonFromUpstash(check.key));
-  const [results, metas] = await Promise.all([Promise.all(reads), Promise.all(metaReads)]);
-  const { cached_at, stale } = evaluateFreshness(freshnessChecks, metas);
+  // #6080 deployment-order grace. Only checks declaring a content contract pay
+  // for this read, so it is one extra command on get_chokepoint_status and
+  // none at all on every other tool.
+  const activationKeys = [...new Set(
+    freshnessChecks
+      .map((check) => check.contentFreshnessActivationKey)
+      .filter((key): key is string => typeof key === 'string' && key !== ''),
+  )];
+  // EXISTS, not GET — the marker's meaning is presence, and both health
+  // surfaces read it that way through the shared `readExistsFlags` helper.
+  // Reading it as JSON instead would make MCP disagree with them for any marker
+  // value that is not valid JSON, which is the same class of cross-surface
+  // divergence #6080 exists to close.
+  // redisPipeline never rejects — it returns null on any failure — so this
+  // cannot turn a freshness hint into a hard tool-execution failure.
+  const activationRead = activationKeys.length > 0
+    ? redisPipeline(activationKeys.map((key) => ['EXISTS', key]))
+    : Promise.resolve([]);
+  const [results, metas, activationResults] = await Promise.all([
+    Promise.all(reads),
+    Promise.all(metaReads),
+    activationRead,
+  ]);
+  // Three-valued on purpose: only a marker we actually read and found ABSENT
+  // earns the deployment-order grace. An unreadable marker stays out of the
+  // map, so evaluateFreshness evaluates the block and fails closed rather than
+  // granting a grace that would never expire.
+  const activationStates = readExistsFlags(activationResults, activationKeys);
+  // A marker this tool needed could not be read, so `stale` below was computed
+  // WITHOUT knowing whether the producer has ever published. Both health
+  // surfaces publish exactly this as `activationUnknown` (api/health.js,
+  // api/seed-health.js) for a reason api/health.js states outright: otherwise a
+  // verdict resting on an unreadable marker is byte-identical to one resting on
+  // evidence, and the two need different remediations. MCP alarmed on this but
+  // told its CALLER nothing — `stale: true` looked the same whether the marker
+  // was unreadable, the producer regressed, or the grace window closed. One
+  // boolean drives both the alarm and the wire field so they cannot drift.
+  const activationUnknown = activationKeys.length > 0
+    && activationStates.size !== activationKeys.length;
+  if (activationUnknown) {
+    captureSilentError(new Error('mcp activation marker read failed'), {
+      tags: { route: 'api/mcp', step: 'activation-marker', tool: tool.name },
+    });
+  }
+  // Sample wall time AFTER the Redis reads, never at function entry. The same
+  // rule api/health.js applies via snapshotNow(): a request that begins inside
+  // an activation window but finishes after it must not report the grace as
+  // still live, or MCP briefly disagrees with the health surfaces at the exact
+  // instant the deadline passes. `now` stays injectable as a test seam.
+  const evaluatedAt = now ?? Date.now();
+  const { cached_at, stale, contentFreshnessPendingUntil } = evaluateFreshness(
+    freshnessChecks,
+    metas,
+    evaluatedAt,
+    activationStates,
+  );
 
   // F6: if every cache key returned null/undefined AND the tool actually
   // had keys configured, this is a degenerate-empty result (Redis transient
-  // / stampede). Throw so dispatchToolsCall's catch fires the DECR rollback
-  // — without this, the user's quota burns silently on a useless response.
+  // / stampede). Throw so dispatchToolsCall reports a normal tool-execution
+  // failure; for Pro callers the already-reserved daily slot stays charged
+  // because this check runs after the tool has executed.
   //
   // Cache-tools always have at least one key (validated in the registry
   // type). The all-null case is structurally distinguishable from "the
@@ -65,7 +137,7 @@ export async function executeTool(
       const seg = parts[idx] ?? '';
       if (!NON_LABEL.test(seg)) { label = seg; break; }
     }
-    data[label || (parts[0] ?? key)] = results[i];
+    data[tool._cacheLabels?.[key] || label || (parts[0] ?? key)] = results[i];
   });
 
   // Optional in-memory post-filter (declared per-tool, mirrors that tool's
@@ -85,7 +157,13 @@ export async function executeTool(
     try {
       result = tool._postFilter(structuredClone(data), params);
     } catch (err) {
-      captureSilentError(err, { tags: { route: 'api/mcp', step: 'post-filter', tool: tool.name } });
+      // Same minified-frame over-grouping guard as the tool-execution catch
+      // below — key on step + tool + error type so a post-filter bug in one
+      // tool doesn't merge into the shared api/mcp catch-all (WORLDMONITOR-T8).
+      captureSilentError(err, {
+        tags: { route: 'api/mcp', step: 'post-filter', tool: tool.name },
+        fingerprint: mcpErrorFingerprint('post-filter', tool.name, err),
+      });
       result = data;
     }
   }
@@ -94,9 +172,15 @@ export async function executeTool(
   // the filter so it composes (`country: "DE", summary: true` → counts/samples
   // for DE). Independent of filter success: a thrown filter still pristine-
   // summarises.
-  if (argBool(params.summary)) result = summarizeData(result);
+  if (argBool(params.summary)) result = tool._summarize ? tool._summarize(result) : summarizeData(result);
 
-  return { cached_at, stale, data: result };
+  return {
+    cached_at,
+    stale,
+    ...(activationUnknown ? { activationUnknown: true } : {}),
+    ...(contentFreshnessPendingUntil === undefined ? {} : { contentFreshnessPendingUntil }),
+    data: result,
+  };
 }
 
 export async function dispatchToolsCall(
@@ -106,6 +190,11 @@ export async function dispatchToolsCall(
   body: { id?: unknown; params?: unknown },
   corsHeaders: Record<string, string>,
   ctx?: { waitUntil: (p: Promise<unknown>) => void },
+  // Daily allowance resolved by the context pre-check (api/mcp/auth.ts) from
+  // the entitlement it already fetched. Omitted → `PRO_DAILY_QUOTA_LIMIT`;
+  // null → unlimited. Only the `pro` context ever supplies one (KTD6), so a
+  // caller that skips the pre-check simply inherits the plan default.
+  mcpDailyLimit?: number | null,
 ): Promise<Response> {
   const id = body.id ?? null;
   const p = body.params as { name?: string; arguments?: Record<string, unknown> } | null;
@@ -118,47 +207,61 @@ export async function dispatchToolsCall(
   }
 
   // Pro-only INCR-first reservation. Both cache-only AND RPC tools count
-  // toward the daily 50/day cap — EXCEPT `describe_tool` (v1.5.0), which
+  // toward the caller's daily cap — EXCEPT `describe_tool` (v1.5.0), which
   // is metadata-only and is actively encouraged by SERVER_INSTRUCTIONS
   // when the compressed tools/list entry is ambiguous. Charging quota for
   // schema lookups would (a) discourage the LLM from using it, defeating
   // the v1.5.0 compression's UX hedge, and (b) lock out Pro users at the
-  // 50/day cap from even seeing tool definitions. Exempt by name; rate-
+  // daily cap from even seeing tool definitions. Exempt by name; rate-
   // limiter (60/min) still applies as the abuse guard.
   const isMetadataTool = p.name === 'describe_tool';
-  let proRollback: (() => Promise<void>) | null = null;
-  if (context.kind === 'pro' && !isMetadataTool) {
-    const reservation = await reserveQuota(context.userId, deps.redisPipeline);
+  // user_key (#4859) consumes the same per-user daily quota as pro: cache
+  // tools read Upstash directly (no downstream gateway metering), so an
+  // unquota'd user_key would be an unmetered data loophole bounded only by
+  // the 60/min limiter. Raising API-plan MCP allowances above the Pro cap is
+  // a deliberate follow-up, not a default — which is why `mcpDailyLimit`
+  // arrives unset for that kind (api/mcp/auth.ts::runUserKeyPreChecks).
+  if ((context.kind === 'pro' || context.kind === 'user_key') && !isMetadataTool) {
+    const reservation = await reserveQuota(context.userId, deps.redisPipeline, mcpDailyLimit);
     if (!reservation.ok) {
       if (reservation.reason === 'cap-exceeded') {
+        // `floor` is the limit the reservation actually enforced, so the copy
+        // can never quote a different number from the one that rejected.
         return new Response(
-          JSON.stringify({ jsonrpc: '2.0', id, error: { code: -32029, message: `Daily MCP quota exceeded (${PRO_DAILY_QUOTA_LIMIT}/day). Resets at next UTC midnight.` } }),
-          { status: 429, headers: { 'Content-Type': 'application/json', 'Retry-After': String(secondsUntilUtcMidnight()), ...corsHeaders } },
+          JSON.stringify({ jsonrpc: '2.0', id, error: { code: -32029, message: `Daily MCP quota exceeded (${reservation.floor}/day). Resets at next UTC midnight.` } }),
+          { status: 429, headers: withMcpNoStore({ 'Content-Type': 'application/json', 'Retry-After': String(secondsUntilUtcMidnight()), ...corsHeaders }) },
         );
       }
       // Hard-cap correctness: NEVER dispatch on reservation failure.
       return new Response(
         JSON.stringify({ jsonrpc: '2.0', id, error: { code: -32603, message: 'Service temporarily unavailable, retry in a moment.' } }),
-        { status: 503, headers: { 'Content-Type': 'application/json', 'Retry-After': '5', ...corsHeaders } },
+        { status: 503, headers: withMcpNoStore({ 'Content-Type': 'application/json', 'Retry-After': '5', ...corsHeaders }) },
       );
     }
-    proRollback = reservation.rollback;
+    // No caller-side rollback of the reservation: once we pass this point the
+    // tool runs and the daily slot is charged for good (GHSA-hcq5). The only
+    // rollback is INSIDE reserveQuota, for the pre-dispatch cap-exceeded case.
   }
 
   const jmespathArg = p.arguments?.jmespath;
   const jmespathUsed = typeof jmespathArg === 'string' && jmespathArg.length > 0;
   // tStart is captured AFTER the Pro reservation round-trip — `latency_ms`
   // reports time-in-tool, not time-in-tool-plus-time-in-quota-reservation.
-  // Mirrors the error-path rollback exclusion below.
   // TODO(v1.6.x): include `mcpTokenId` in the telemetry payload for Pro
   // contexts so downstream per-tenant aggregation can join on it. Out of
   // scope for v1 since the dashboards we ship next only need `auth_kind`.
   const tStart = Date.now();
+  let execution: McpToolExecutionContext | undefined;
   try {
     let result: unknown;
     if (tool._execute) {
-      const baseUrl = new URL(req.url).origin;
-      result = await tool._execute(p.arguments ?? {}, baseUrl, context);
+      execution = createMcpToolExecutionContext(req.url);
+      result = await tool._execute(
+        p.arguments ?? {},
+        execution.downstreamOrigin,
+        context,
+        execution,
+      );
     } else {
       result = await executeTool(tool, p.arguments ?? {});
     }
@@ -167,11 +270,10 @@ export async function dispatchToolsCall(
     //
     // Universal JMESPath projection (v1.4.0). `applyJmespath` never throws
     // — soft-failure modes return a `_jmespath_error` envelope as `text`
-    // inside the normal response. So this stays INSIDE the try/catch but
-    // does NOT participate in the quota DECR path: a bad expression is a
-    // *user* error after a successful tool dispatch, not a system error.
-    // Genuine tool-execution throws (e.g. `cache_all_null`) still hit the
-    // catch below and rollback. Single JSON.stringify per request when
+    // inside the normal response, so a bad expression is a *user* error after
+    // a successful dispatch, not a thrown system error. Genuine tool-execution
+    // throws (e.g. `cache_all_null`) still hit the catch below. Single
+    // JSON.stringify per request when
     // telemetry is off; one extra stringify when MCP_TELEMETRY is enabled
     // so we can report `bytes_pre_jmespath` separately from the projected
     // size.
@@ -188,7 +290,7 @@ export async function dispatchToolsCall(
       if (jmespathUsed) {
         // Telemetry stringify must never escape into the outer catch — a
         // circular `result` with a clean JMESPath projection would otherwise
-        // turn a successful request into a 5xx + Pro-quota rollback. On
+        // turn a successful request into a 5xx tool error. On
         // failure, report `bytes_pre_jmespath: -1` (sentinel: measurement
         // unavailable) and keep the response intact.
         try {
@@ -214,9 +316,10 @@ export async function dispatchToolsCall(
       });
     }
     if (budgetExceeded) {
-      // Rollback Pro quota — the user received no usable data, so the
-      // daily slot should not be consumed (mirrors the catch-block rollback).
-      if (proRollback) await proRollback();
+      // GHSA-hcq5: do NOT refund the Pro daily slot here. `_execute()` already
+      // ran its full upstream fetch/compute before we measured the output, so
+      // the cost is sunk — refunding let a Pro token drive unlimited real cost
+      // by always exceeding the budget. The user still gets an actionable hint.
       const hint = jmespathUsed
         ? 'Response still exceeds tool output budget after JMESPath projection. Use a more selective expression to project fewer fields, or apply tool-level filters to narrow the result set.'
         : 'Response exceeds tool output budget. Use the jmespath argument to project only the fields you need, or apply filters to narrow the result set.';
@@ -229,13 +332,15 @@ export async function dispatchToolsCall(
     }
     return rpcOk(id, { content: [{ type: 'text', text }] }, corsHeaders);
   } catch (err: unknown) {
-    // Capture tool-execution latency BEFORE the rollback round-trip — the
-    // P95 dashboard reads `latency_ms` as time-in-tool, not time-in-tool-
-    // plus-time-in-Convex-rollback. Rollback can add hundreds of ms on a
-    // slow upstream and would otherwise silently inflate the error-path
-    // percentile.
+    // `latency_ms` is time-in-tool (from tStart, captured after the quota
+    // reservation) so the P95 error-path dashboard isn't skewed by reservation
+    // latency.
     const latencyMs = Date.now() - tStart;
-    if (proRollback) await proRollback();
+    // GHSA-hcq5: do NOT refund the Pro daily slot on a tool-execution error.
+    // `_execute()` above already incurred the upstream cost, so the slot stays
+    // charged — refunding let a Pro token bypass the daily cap by driving calls
+    // that reliably error after the costly fetch. Pre-execution failures
+    // (reservation/validation) are handled before dispatch and never reach here.
     // HTTP 4xx from an internal sibling fetch (e.g. `feed-digest HTTP 401`)
     // is expected-but-trackable: transient HMAC/auth/quota drift, replay-window
     // skew, or a single user's expired context. Report at `warning` so single
@@ -246,12 +351,38 @@ export async function dispatchToolsCall(
     // fire on 4xx while Sentry does not, defeating the downgrade.
     const message = err instanceof Error ? err.message : String(err);
     const isClient4xx = /HTTP 4\d\d\b/.test(message);
-    const log = isClient4xx ? console.warn : console.error;
+    // A typed billing denial (incl. its 503 pending/failed variants) is an
+    // expected, handled customer state — warning-level, not error-level, so
+    // Sentry/log alerts don't page on ordinary billing churn.
+    const isExpectedDenial = err instanceof BillingDenialError;
+    const isExpectedSourceOutage = err instanceof McpSourceUnavailableError;
+    const downstreamTags = downstreamErrorTags(err);
+    const isBothFailed = err instanceof BothSourcesFailedError;
+    const log = isClient4xx || isExpectedDenial || isExpectedSourceOutage ? console.warn : console.error;
     log('[mcp] tool execution error:', err);
     captureSilentError(err, {
-      tags: { route: 'api/mcp', step: 'tool-execution', tool: tool.name },
+      tags: {
+        route: 'api/mcp',
+        step: 'tool-execution',
+        tool: tool.name,
+        auth_kind: context.kind,
+        ...(execution ? {
+          inbound_host_class: execution.inboundHostClass,
+          downstream_origin: execution.downstreamOriginTag,
+        } : {}),
+        ...downstreamTags,
+      },
+      ...(isBothFailed ? {
+        extra: {
+          civilian_failure_detail: err.civilianFailureDetail,
+          military_failure_detail: err.militaryFailureDetail,
+        },
+      } : {}),
       ctx,
-      ...(isClient4xx ? { level: 'warning' as const } : {}),
+      // Split the api/mcp catch-all (WORLDMONITOR-T8) into per-tool,
+      // per-status groups — see api/mcp/error-fingerprint.ts.
+      fingerprint: mcpErrorFingerprint('tool-execution', tool.name, err),
+      ...(isClient4xx || isExpectedDenial || isExpectedSourceOutage ? { level: 'warning' as const } : {}),
     });
     emitTelemetry('mcp.toolcall', {
       tool: tool.name,
@@ -263,9 +394,40 @@ export async function dispatchToolsCall(
       jmespath_used: jmespathUsed,
       jmespath_failed: null,
       ok: false,
-      error_kind: isClient4xx ? 'client_4xx' : 'server_error',
+      error_kind: isClient4xx
+        ? 'client_4xx'
+        : isExpectedSourceOutage
+          ? 'source_unavailable'
+          : 'server_error',
       budget_exceeded: false,
     });
+    // #4770: a mid-request billing denial from the gateway keeps its full
+    // contract (status, Retry-After, X-Billing-Verification, data.code)
+    // instead of flattening into the generic -32603. The pre-dispatch
+    // entitlement gate catches most billing denials; this covers the window
+    // between that pre-check and the tool's downstream fetch.
+    if (err instanceof BillingDenialError) {
+      const denial = getMcpBillingVerificationDenial(
+        { billingStatus: err.billingCode, retryAfterSeconds: err.retryAfterSeconds },
+        corsHeaders,
+        id,
+      );
+      if (denial) return denial;
+    }
+    if (err instanceof McpSourceUnavailableError) {
+      return rpcError(
+        id,
+        -32003,
+        'Required data inputs are unavailable',
+        corsHeaders,
+        {
+          retryable: true,
+          stale: true,
+          unavailable_inputs: err.unavailableInputs,
+          failed_inputs: err.failedInputs,
+        },
+      );
+    }
     return rpcError(id, -32603, 'Internal error: data fetch failed', corsHeaders);
   }
 }

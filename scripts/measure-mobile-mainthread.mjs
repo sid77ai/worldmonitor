@@ -3,6 +3,7 @@
  * Mobile main-thread attribution harness (#4443 / U2).
  *
  * Loads /dashboard under mobile emulation + CPU throttle and attributes:
+ *   - Chrome trace renderer main-thread self-time by category + itemized Other events
  *   - long tasks (PerformanceObserver 'longtask') by source, with TBT contribution
  *   - DOM-node counts per source (map SVG subtree vs panels)
  *
@@ -21,6 +22,14 @@
  *   (default url: https://worldmonitor.app/dashboard)
  */
 import { pathToFileURL } from 'node:url';
+import {
+  buildDecomposition,
+  computeSelfTimeByName,
+  selectRendererMainThreadEvents,
+  readTraceStream,
+  TRACE_CATEGORIES,
+  waitForTraceComplete,
+} from './measure-desktop-mainthread.mjs';
 
 const TBT_THRESHOLD_MS = 50;
 
@@ -62,6 +71,21 @@ export function rankLongTasks(entries) {
     .sort((a, b) => b.tbtMs - a.tbtMs || b.totalMs - a.totalMs);
 }
 
+function summarizeLongTaskWindows(entries) {
+  return (Array.isArray(entries) ? entries : [])
+    .filter((entry) => (Number(entry?.duration) || 0) > TBT_THRESHOLD_MS)
+    .map((entry) => {
+      const startTime = Number(entry?.startTime) || 0;
+      const duration = Number(entry?.duration) || 0;
+      return {
+        source: longTaskSource(entry),
+        startTime: round(startTime),
+        duration: round(duration),
+        endTime: round(startTime + duration),
+      };
+    });
+}
+
 /** Headline long-task summary: counts, total ms, TBT ms, and the per-source ranking. */
 export function summarizeLongTasks(entries) {
   const list = Array.isArray(entries) ? entries : [];
@@ -74,6 +98,7 @@ export function summarizeLongTasks(entries) {
     totalMs: round(totalMs),
     tbtMs: round(tbtMs),
     ranked: rankLongTasks(list),
+    windows: summarizeLongTaskWindows(list),
   };
 }
 
@@ -81,6 +106,43 @@ export function summarizeLongTasks(entries) {
  * Attribute DOM nodes across named sources (e.g. { total, mapSvg, panels }).
  * Returns the total plus per-source rows with share %, sorted by node count desc.
  */
+function summarizeLcpResources(resources) {
+  return (Array.isArray(resources) ? resources : []).map((resource) => ({
+    category: String(resource?.category || 'unknown'),
+    count: Number(resource?.count) || 0,
+    encodedBodySize: round(resource?.encodedBodySize),
+    transferSize: round(resource?.transferSize),
+  }));
+}
+
+function summarizeLcpMarks(marks) {
+  return (Array.isArray(marks) ? marks : []).map((mark) => ({
+    name: String(mark?.name || ''),
+    startTime: round(mark?.startTime),
+    ...(mark?.detail ? { detail: mark.detail } : {}),
+  }));
+}
+
+/** Summarize the opt-in window.__wmLcpDebug snapshot captured by the app. */
+export function summarizeLcpDebug(snapshot) {
+  const entries = Array.isArray(snapshot?.entries) ? snapshot.entries : [];
+  const latest = entries.at(-1) || null;
+  return {
+    candidate: latest ? {
+      closest: latest.element?.closest || '',
+      selector: latest.element?.selector || '',
+      size: Number(latest.size) || 0,
+      startTime: round(latest.startTime),
+      tagName: latest.element?.tagName || '',
+      url: latest.url || '',
+    } : null,
+    context: snapshot?.context ?? latest?.context ?? null,
+    entryCount: entries.length,
+    marks: summarizeLcpMarks(snapshot?.marks),
+    resources: summarizeLcpResources(latest?.resources ?? snapshot?.resources),
+  };
+}
+
 export function attributeDomNodes(counts) {
   const entries = Object.entries(counts || {}).filter(([k]) => k !== 'total');
   const total =
@@ -133,6 +195,11 @@ async function measure(url, { cpu = 4, settle = 15000, device = 'iPhone 14 Pro M
       /* CDP throttle unavailable — continue at host speed */
     }
     await page.addInitScript(() => {
+      try {
+        localStorage.setItem('wm_lcp_debug', '1');
+      } catch {
+        /* storage unavailable */
+      }
       window.__longtasks = [];
       try {
         new PerformanceObserver((list) => {
@@ -154,9 +221,43 @@ async function measure(url, { cpu = 4, settle = 15000, device = 'iPhone 14 Pro M
         /* longtask unsupported */
       }
     });
+    let trace = null;
+    let traceWarning = "";
+    try {
+      await client.send("Tracing.start", {
+        transferMode: "ReturnAsStream",
+        traceConfig: { recordMode: "recordAsMuchAsPossible", includedCategories: TRACE_CATEGORIES },
+      });
+    } catch (err) {
+      traceWarning = "CDP tracing unavailable: " + (err?.message || String(err));
+    }
     await page.goto(url, { waitUntil: 'load', timeout: 60000 });
     await page.waitForTimeout(settle);
+    if (!traceWarning) {
+      try {
+        const traceAbort = new AbortController();
+        const completePromise = waitForTraceComplete(client, undefined, { signal: traceAbort.signal });
+        try {
+          await client.send("Tracing.end");
+        } catch (err) {
+          traceAbort.abort();
+          try {
+            await completePromise;
+          } catch {
+            /* expected when cancelling the trace-complete waiter */
+          }
+          throw err;
+        }
+        const { stream } = await completePromise;
+        if (!stream) throw new Error("Tracing completed without an IO stream");
+        const raw = await readTraceStream(client, stream);
+        trace = JSON.parse(raw);
+      } catch (err) {
+        traceWarning = "CDP trace capture failed: " + (err?.message || String(err));
+      }
+    }
     const longtasks = await page.evaluate(() => window.__longtasks || []);
+    const lcpDebug = await page.evaluate(() => window.__wmLcpDebug?.getSnapshot?.() ?? null);
     const nodeCounts = await page.evaluate(() => {
       // Count each element at most once. Summing per-match subtrees would double-count
       // a .panel nested inside another .panel; the `, sel *` union keeps it unique.
@@ -173,7 +274,7 @@ async function measure(url, { cpu = 4, settle = 15000, device = 'iPhone 14 Pro M
         panels: uniqueCount('.panel, .panel *'),
       };
     });
-    return { url, cpu, longtasks, nodeCounts };
+    return { url, cpu, trace, traceWarning, longtasks, lcpDebug, nodeCounts };
   } finally {
     await browser.close();
   }
@@ -181,17 +282,74 @@ async function measure(url, { cpu = 4, settle = 15000, device = 'iPhone 14 Pro M
 
 /** Build the structured report (pure — exported for tests). */
 export function buildReport(result) {
+  const events = result?.trace?.traceEvents || (Array.isArray(result?.trace) ? result.trace : []);
+  const { mainThread, completeEvents } = selectRendererMainThreadEvents(events);
+  const traceWarning = result?.traceWarning
+    || (mainThread ? "" : "no CrRendererMain thread found in trace; not attributing");
+  const traceReport = (() => {
+    if (traceWarning) {
+      return {
+        mainThread: null,
+        mainThreadMs: 0,
+        categories: [],
+        other: [],
+        warning: traceWarning,
+      };
+    }
+    const { byName } = computeSelfTimeByName(completeEvents);
+    return {
+      mainThread,
+      ...buildDecomposition(byName),
+    };
+  })();
+
   return {
     url: result?.url,
     cpu: result?.cpu,
+    ...traceReport,
+    lcp: summarizeLcpDebug(result?.lcpDebug),
     tasks: summarizeLongTasks(result?.longtasks),
     nodes: attributeDomNodes(result?.nodeCounts),
   };
 }
 
 function printHuman(report) {
-  const { tasks, nodes } = report;
-  console.log(`\nMobile main-thread attribution — ${report.url} (CPU ${report.cpu}x)\n`);
+  const { lcp, tasks, nodes } = report;
+  console.log("\nMobile main-thread attribution — " + report.url + " (CPU " + report.cpu + "x)\n");
+  console.log("Main-thread self-time total: " + report.mainThreadMs + "ms  (thread " + (report.mainThread || "unknown") + ")");
+  if (report.categories.length > 0) {
+    console.log("By category (share of attributed main-thread self-time):");
+    for (const c of report.categories) {
+      console.log("  " + c.category.padEnd(20) + " " + String(c.ms).padStart(9) + "ms  (" + c.pct + "%)");
+    }
+    console.log("\n\"Other\" decomposed (top events — this is the mobile #4443 black box):");
+    for (const o of report.other) {
+      console.log("  " + o.name.padEnd(36) + " " + String(o.ms).padStart(9) + "ms  (" + o.pct + "%)");
+    }
+    console.log("");
+  }
+  if (report.warning) {
+    console.log("Trace warning:");
+    console.log("  " + report.warning);
+    console.log("");
+  }
+  if (lcp?.candidate) {
+    const candidate = lcp.candidate;
+    console.log(
+      `LCP candidate: ${candidate.selector || candidate.tagName || 'unknown'}`
+      + ` (${candidate.closest || 'uncategorized'} · ${candidate.startTime}ms · ${candidate.size} px²)`,
+    );
+    if (lcp.resources.length > 0) {
+      console.log('Pre-LCP resources:');
+      for (const resource of lcp.resources) {
+        console.log(
+          `  ${resource.category.padEnd(20)} ${String(resource.count).padStart(3)} requests`
+          + ` · transfer ${String(resource.transferSize).padStart(7)} bytes`,
+        );
+      }
+    }
+    console.log('');
+  }
   console.log(
     `Long tasks: ${tasks.taskCount} (${tasks.longTaskCount} >50ms) · total ${tasks.totalMs}ms · TBT ${tasks.tbtMs}ms`,
   );
@@ -202,7 +360,8 @@ function printHuman(report) {
   for (const r of nodes.rows) {
     console.log(`  ${r.source.padEnd(28)} ${String(r.nodes).padStart(7)}  (${r.sharePct}%)`);
   }
-  console.log('');
+  console.log("\nNote: absolute ms is host-contention-sensitive (#4486). Trust the RELATIVE");
+  console.log("shares here; take authoritative absolute mobile timings from PageSpeed/Calibre.\n");
 }
 
 async function main() {

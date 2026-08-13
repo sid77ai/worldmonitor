@@ -1,15 +1,25 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { readdirSync, readFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
+const appSrcRaw = readFileSync(resolve(__dirname, '../src/App.ts'), 'utf-8');
+// Comment-stripped view for guards that assert a registration EXISTS. Scanning
+// raw text lets a commented-out block satisfy the guard, which is the exact
+// vacuous-pass this class of source-regex check is written to prevent — a
+// panel commented out for debugging would ship dead with CI green.
+// Line comments only: `//` inside a string literal is not a concern in the
+// call-shape patterns these guards match.
+const appSrc = appSrcRaw.replace(/^\s*\/\/.*$/gm, '');
 const panelLayoutSrc = readFileSync(resolve(__dirname, '../src/app/panel-layout.ts'), 'utf-8');
 const panelsSrc = readFileSync(resolve(__dirname, '../src/config/panels.ts'), 'utf-8');
 const commandsSrc = readFileSync(resolve(__dirname, '../src/config/commands.ts'), 'utf-8');
 
 const VARIANT_FILES = ['full', 'tech', 'finance', 'commodity', 'energy', 'happy'];
+const PANEL_WIDE_CLASS_RE = /className:\s*['"][^'"]*\bpanel-wide\b/;
+const COMPONENT_SOURCE_RE = /\.tsx?$/;
 
 // Depth-aware extraction of the TOP-LEVEL keys of a `const X_PANELS = { ... }`
 // object literal — i.e. the panel ids, not nested config keys like
@@ -100,6 +110,230 @@ function parsePanelKeys(variant) {
   return keys;
 }
 
+// Characters after which a `/` begins a regex literal rather than division.
+// In object-literal / call-argument contexts (all we parse here) a regex value
+// always follows one of these, so the heuristic is reliable for super(...) bodies.
+const REGEX_START_PREFIX = new Set([undefined, '(', ',', ';', ':', '=', '!', '&', '|', '?', '{', '}', '[', '+', '-', '*', '%', '<', '>', '~', '^']);
+
+function findMatchingBrace(src, openIndex) {
+  let depth = 0;
+  let quote = null;
+  let escaped = false;
+  let lineComment = false;
+  let blockComment = false;
+  let inRegex = false;
+  let regexClass = false;
+  // Last non-whitespace code character, used to disambiguate `/` (regex vs divide).
+  let prevSignificant;
+
+  for (let i = openIndex; i < src.length; i++) {
+    const char = src[i];
+    const next = src[i + 1];
+
+    if (lineComment) {
+      if (char === '\n') lineComment = false;
+      continue;
+    }
+    if (blockComment) {
+      if (char === '*' && next === '/') {
+        blockComment = false;
+        i++;
+      }
+      continue;
+    }
+    if (inRegex) {
+      if (escaped) {
+        escaped = false;
+        continue;
+      }
+      if (char === '\\') {
+        escaped = true;
+        continue;
+      }
+      if (char === '[') regexClass = true;
+      else if (char === ']') regexClass = false;
+      else if (char === '/' && !regexClass) inRegex = false;
+      else if (char === '\n') inRegex = false; // unterminated literal; bail out
+      continue;
+    }
+    if (quote) {
+      if (escaped) {
+        escaped = false;
+        continue;
+      }
+      if (char === '\\') {
+        escaped = true;
+        continue;
+      }
+      if (char === quote) quote = null;
+      continue;
+    }
+
+    if (char === '/' && next === '/') {
+      lineComment = true;
+      i++;
+      continue;
+    }
+    if (char === '/' && next === '*') {
+      blockComment = true;
+      i++;
+      continue;
+    }
+    if (char === '/' && REGEX_START_PREFIX.has(prevSignificant)) {
+      inRegex = true;
+      regexClass = false;
+      prevSignificant = '/';
+      continue;
+    }
+    if (char === '\'' || char === '"' || char === '`') {
+      quote = char;
+      prevSignificant = char;
+      continue;
+    }
+    if (char === '{') depth++;
+    else if (char === '}') {
+      depth--;
+      if (depth === 0) return i;
+    }
+    if (!/\s/.test(char)) prevSignificant = char;
+  }
+  return -1;
+}
+
+function staticStringLiteralValue(rawValue) {
+  const value = rawValue.trim();
+  if (value.length < 2) return null;
+  const quote = value[0];
+  if ((quote === '\'' || quote === '"') && value.endsWith(quote)) {
+    return value.slice(1, -1);
+  }
+  if (quote === '`' && value.endsWith('`') && !value.includes('${')) {
+    return value.slice(1, -1);
+  }
+  return null;
+}
+
+function superObjectBodies(src) {
+  const bodies = [];
+  let searchIndex = 0;
+  while (searchIndex < src.length) {
+    const superIndex = src.indexOf('super(', searchIndex);
+    if (superIndex === -1) break;
+    const open = src.indexOf('{', superIndex);
+    const closeParen = src.indexOf(')', superIndex);
+    if (open === -1 || (closeParen !== -1 && closeParen < open)) {
+      searchIndex = superIndex + 'super('.length;
+      continue;
+    }
+    const close = findMatchingBrace(src, open);
+    if (close === -1) {
+      searchIndex = open + 1;
+      continue;
+    }
+    bodies.push(src.slice(open + 1, close));
+    searchIndex = close + 1;
+  }
+  return bodies;
+}
+
+function naturalDeferredPanelFootprints() {
+  const componentsDir = resolve(__dirname, '../src/components');
+  const footprints = new Map();
+  for (const file of readdirSync(componentsDir)) {
+    if (!COMPONENT_SOURCE_RE.test(file) || file.endsWith('.d.ts')) continue;
+    const src = readFileSync(resolve(componentsDir, file), 'utf-8');
+    for (const body of superObjectBodies(src)) {
+      const id = body.match(/id:\s*['"]([^'"]+)['"]/);
+      if (!id) continue;
+      const classNameRaw = body.match(/className:\s*([^,\n}]+)/);
+      let panelWide = false;
+      let unverifiableClassName = null;
+      if (classNameRaw) {
+        const classNameValue = staticStringLiteralValue(classNameRaw[1]);
+        if (classNameValue === null) {
+          unverifiableClassName = classNameRaw[1].trim();
+        } else {
+          panelWide = /\bpanel-wide\b/.test(classNameValue);
+        }
+      }
+
+      // Capture the raw defaultRowSpan value so a non-literal (variable or
+      // expression) is reported as unverifiable rather than silently dropped —
+      // otherwise its footprint would escape this guard and reintroduce CLS.
+      const rowSpanRaw = body.match(/defaultRowSpan:\s*([^,\n}]+)/);
+      let rowSpan = null;
+      let unverifiableRowSpan = null;
+      if (rowSpanRaw) {
+        const value = rowSpanRaw[1].trim();
+        if (/^[2-4]$/.test(value)) rowSpan = value;
+        else if (value !== '1') unverifiableRowSpan = value;
+      }
+
+      if (!rowSpan && !panelWide && !unverifiableRowSpan && !unverifiableClassName) continue;
+      footprints.set(id[1], { file, rowSpan, panelWide, unverifiableRowSpan, unverifiableClassName });
+    }
+  }
+  return footprints;
+}
+
+function deferredPanelFootprintRegistryEntries() {
+  const decl = panelLayoutSrc.indexOf('DEFERRED_PANEL_NATURAL_FOOTPRINTS');
+  assert.notEqual(decl, -1, 'DEFERRED_PANEL_NATURAL_FOOTPRINTS registry not found');
+  const open = panelLayoutSrc.indexOf('{', panelLayoutSrc.indexOf('= {', decl));
+  const close = findMatchingBrace(panelLayoutSrc, open);
+  assert.ok(open !== -1 && close !== -1, 'DEFERRED_PANEL_NATURAL_FOOTPRINTS body not found');
+  const body = panelLayoutSrc.slice(open + 1, close);
+  const entries = new Map();
+  const entryRe = /(?:['"]([^'"]+)['"]|([a-zA-Z0-9_-]+))\s*:\s*\{/g;
+  let match;
+  while ((match = entryRe.exec(body))) {
+    const key = match[1] || match[2];
+    const entryOpen = body.indexOf('{', match.index);
+    const entryClose = findMatchingBrace(body, entryOpen);
+    assert.ok(entryClose !== -1, 'unclosed deferred footprint entry for ' + key);
+    entries.set(key, body.slice(entryOpen + 1, entryClose));
+    entryRe.lastIndex = entryClose + 1;
+  }
+  return entries;
+}
+
+
+function deferredDynamicPanelFootprintRegistryEntries() {
+  const decl = panelLayoutSrc.indexOf('DEFERRED_DYNAMIC_PANEL_FOOTPRINTS');
+  assert.notEqual(decl, -1, 'DEFERRED_DYNAMIC_PANEL_FOOTPRINTS registry not found');
+  const open = panelLayoutSrc.indexOf('{', panelLayoutSrc.indexOf('= {', decl));
+  const close = findMatchingBrace(panelLayoutSrc, open);
+  assert.ok(open !== -1 && close !== -1, 'DEFERRED_DYNAMIC_PANEL_FOOTPRINTS body not found');
+  const body = panelLayoutSrc.slice(open + 1, close);
+  const entries = new Map();
+  const entryRe = /(?:['"]([^'"]+)['"]|([a-zA-Z0-9_-]+))\s*:\s*\{/g;
+  let match;
+  while ((match = entryRe.exec(body))) {
+    const key = match[1] || match[2];
+    const entryOpen = body.indexOf('{', match.index);
+    const entryClose = findMatchingBrace(body, entryOpen);
+    assert.ok(entryClose !== -1, 'unclosed dynamic deferred footprint entry for ' + key);
+    entries.set(key, body.slice(entryOpen + 1, entryClose));
+    entryRe.lastIndex = entryClose + 1;
+  }
+  return entries;
+}
+
+function dynamicConstructorRowSpan(file, className) {
+  const src = readFileSync(resolve(__dirname, '../src/components', file), 'utf-8');
+  for (const body of superObjectBodies(src)) {
+    const classNameRaw = body.match(/className:\s*([^,\n}]+)/);
+    if (!classNameRaw) continue;
+    const classNameValue = staticStringLiteralValue(classNameRaw[1]);
+    if (!classNameValue?.split(/\s+/).includes(className)) continue;
+    const rowSpanRaw = body.match(/defaultRowSpan:\s*([^,\n}]+)/);
+    if (!rowSpanRaw) return undefined;
+    const value = rowSpanRaw[1].trim();
+    return /^\d+$/.test(value) ? Number(value) : undefined;
+  }
+  return undefined;
+}
+
 describe('panel-config guardrails', () => {
   it('every variant config includes "map"', () => {
     for (const v of VARIANT_FILES) {
@@ -175,6 +409,72 @@ describe('panel-config guardrails', () => {
       /panel\.toggle\(config\.enabled\);/,
       'lazy-mounted panels must replay the saved enabled/hidden state after insertion',
     );
+  });
+
+  it('reserves deferred shells for natural wide/tall panel footprints', () => {
+    const mismatches = [];
+    const naturalFootprints = naturalDeferredPanelFootprints();
+    const registryEntries = deferredPanelFootprintRegistryEntries();
+
+    for (const [panelId, footprint] of naturalFootprints) {
+      if (footprint.unverifiableRowSpan) {
+        mismatches.push(
+          panelId + ' (' + footprint.file + ') has a non-literal defaultRowSpan "' +
+            footprint.unverifiableRowSpan + '" this guard cannot verify; inline a literal 2-4 ' +
+            'or extend naturalDeferredPanelFootprints to resolve it',
+        );
+        continue;
+      }
+      if (footprint.unverifiableClassName) {
+        mismatches.push(
+          panelId + ' (' + footprint.file + ') has a non-literal className "' +
+            footprint.unverifiableClassName + '" this guard cannot verify for panel-wide; ' +
+            'inline a static className or extend naturalDeferredPanelFootprints to resolve it',
+        );
+        continue;
+      }
+      const entry = registryEntries.get(panelId);
+      if (!entry) {
+        mismatches.push(panelId + ' (' + footprint.file + ') missing registry entry');
+        continue;
+      }
+      if (footprint.rowSpan && !entry.includes('rowSpan: ' + footprint.rowSpan)) {
+        mismatches.push(panelId + ' (' + footprint.file + ') missing rowSpan: ' + footprint.rowSpan);
+      }
+      if (footprint.panelWide && !PANEL_WIDE_CLASS_RE.test(entry)) {
+        mismatches.push(panelId + ' (' + footprint.file + ') missing panel-wide className');
+      }
+    }
+
+    for (const [panelId, entry] of registryEntries) {
+      const footprint = naturalFootprints.get(panelId);
+      if (!footprint) {
+        mismatches.push(panelId + ' has stale registry entry with no natural wide/tall constructor footprint');
+        continue;
+      }
+      const registeredRowSpan = entry.match(/rowSpan:\s*([2-4])/);
+      if (registeredRowSpan && registeredRowSpan[1] !== footprint.rowSpan) {
+        mismatches.push(panelId + ' registry rowSpan ' + registeredRowSpan[1] + ' does not match constructor footprint');
+      }
+      const registeredPanelWide = PANEL_WIDE_CLASS_RE.test(entry);
+      if (registeredPanelWide !== footprint.panelWide) {
+        mismatches.push(panelId + ' registry panel-wide className does not match constructor footprint');
+      }
+    }
+
+    assert.deepStrictEqual(
+      mismatches,
+      [],
+      'Deferred shell natural footprint registry mismatch:\n' + mismatches.join('\n'),
+    );
+  });
+
+  it('reserves deferred shells for dynamic custom and MCP panel footprints', () => {
+    const dynamicEntries = deferredDynamicPanelFootprintRegistryEntries();
+    assert.match(dynamicEntries.get('cw-') ?? '', /rowSpan:\s*2/, 'cw- dynamic shell row span missing');
+    assert.match(dynamicEntries.get('mcp-') ?? '', /rowSpan:\s*2/, 'mcp- dynamic shell row span missing');
+    assert.equal(dynamicConstructorRowSpan('CustomWidgetPanel.ts', 'custom-widget-panel'), 2);
+    assert.equal(dynamicConstructorRowSpan('McpDataPanel.ts', 'mcp-data-panel'), 2);
   });
 
   it('runs dynamic custom and MCP panels through the mounted-panel hydration path', () => {
@@ -313,6 +613,46 @@ describe('panel-config guardrails', () => {
     );
   });
 
+  // A panel registered ONLY in scheduleRefresh renders its loading radar until
+  // the first interval elapses — six hours for the slow economic panels —
+  // because scheduleRefresh defaults `runImmediately: false` and Panel's
+  // constructor only calls showLoading(). src/App.ts states the contract:
+  // "primeTask wires the panels sit at showLoading() forever because Panel's
+  // constructor calls showLoading() but nothing else triggers fetchData() on
+  // attach — App.ts's primeTask table is the sole near-viewport kickoff path."
+  // The FX panel (#6199) shipped with exactly this gap; three reviewers found
+  // it independently. This turns that class of bug into a build failure.
+  // SCOPE: only the `() => (this.state.panels['x'] as X).fetchData()` shape —
+  // a panel that owns its own fetch and is refreshed on a timer. App.ts has ~45
+  // scheduleRefresh calls; the rest drive services, engines or multi-panel
+  // loaders (correlation-engine, intelligence, health-freshness, news, …) whose
+  // priming contract is different and is NOT asserted here. Broadening to those
+  // needs a per-callback audit, not a wider regex — a wider regex would just
+  // manufacture failures for callbacks that never had this contract.
+  it('every panel that self-fetches on a timer is also primed on first mount', () => {
+    const scheduled = [...appSrc.matchAll(
+      /scheduleRefresh\(\s*'([a-z0-9-]+)',\s*\(\)\s*=>\s*\(this\.state\.panels\['[a-z0-9-]+'\][^)]*\)\.fetchData\(\)/g,
+    )].map((m) => m[1]);
+    const primed = new Set([...appSrc.matchAll(/primeTask\('([a-z0-9-]+)'/g)].map((m) => m[1]));
+
+    // Exact counts, not floors. A floor lets the pattern rot silently: if a
+    // refactor changed the call shape so only 20 of 27 still matched, a `>= 20`
+    // floor would stay green while seven panels quietly left the guard. Bump
+    // these when you add or remove a self-fetching timer-refreshed panel —
+    // being made to notice is the point. (Same convention as the OpenAPI
+    // surface-count assertions in tests/openapi-examples-contract.test.mjs.)
+    assert.equal(scheduled.length, 28, `expected 28 self-fetching scheduled panels, matched ${scheduled.length} — either a panel was added/removed (bump this) or the scheduleRefresh pattern stopped matching (fix the regex)`);
+    assert.equal(primed.size, 41, `expected 41 primeTask entries, matched ${primed.size} — either the prime table changed (bump this) or the primeTask pattern stopped matching (fix the regex)`);
+
+    const unprimed = scheduled.filter((id) => !primed.has(id)).sort();
+    assert.deepStrictEqual(
+      unprimed,
+      [],
+      `These panels refresh on a timer but are never primed on first mount, so they sit at showLoading() until a full interval elapses:\n  ${unprimed.join(', ')}\n` +
+      `Add a shouldPrime('<id>') / primeTask('<id>', () => panel.fetchData()) block in App.ts's primeVisiblePanelData().`,
+    );
+  });
+
   it('every registered panel is categorized in PANEL_CATEGORY_MAP (browsable)', () => {
     const panels = allRegistryPanelIds();
     const categorized = categoryMappedPanelIds();
@@ -390,6 +730,92 @@ describe('panel-config guardrails', () => {
       `prefix would be skipped on variant switches and bypass free-tier gating. Rename to a\n` +
       `non-reserved prefix.`,
     );
+  });
+
+  it('warns in dev when a hydrated panel exceeds its reserved deferred-shell footprint', () => {
+    const mountPanelElement = panelLayoutSrc.match(/private\s+mountPanelElement[\s\S]*?\n {2}\}/);
+    assert.ok(mountPanelElement, 'mountPanelElement method not found');
+    assert.match(
+      mountPanelElement[0],
+      /if\s*\(import\.meta\.env\.DEV\)\s*warnOnDeferredFootprintDrift\(key, placeholder, el\);/,
+      'mountPanelElement must surface deferred-shell footprint drift in dev builds',
+    );
+    assert.match(
+      panelLayoutSrc,
+      /function warnOnDeferredFootprintDrift\(/,
+      'warnOnDeferredFootprintDrift helper must exist',
+    );
+  });
+
+  it('warns in dev when the boot skeleton footprint drifts from the hydrated app shell', () => {
+    const renderLayout = panelLayoutSrc.match(/async\s+renderLayout\(\):\s+Promise<void>\s+\{[\s\S]*?\n {2}\}/);
+    assert.ok(renderLayout, 'renderLayout method not found');
+    assert.match(
+      renderLayout[0],
+      /const\s+bootShellFootprint\s*=\s*import\.meta\.env\.DEV\s*\?\s*captureBootShellFootprint\(this\.ctx\.container\)\s*:\s*null;/,
+      'renderLayout must snapshot the pre-hydration skeleton footprint in dev builds',
+    );
+    assert.match(
+      renderLayout[0],
+      /if\s*\(import\.meta\.env\.DEV\s*&&\s*bootShellFootprint\)\s*warnOnBootShellFootprintDrift\(bootShellFootprint\);/,
+      'renderLayout must surface skeleton->app footprint drift after initial panels/tabs mount',
+    );
+    assert.match(
+      panelLayoutSrc,
+      /function warnOnBootShellFootprintDrift\(/,
+      'warnOnBootShellFootprintDrift helper must exist',
+    );
+    for (const selector of ['.skeleton-header', '.skeleton-tabs', '.skeleton-main', '.skeleton-map', '.skeleton-grid']) {
+      assert.match(
+        panelLayoutSrc,
+        new RegExp(selector.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')),
+        `boot shell footprint guard must include ${selector}`,
+      );
+    }
+  });
+
+  it('keeps brace depth balanced across regex literals inside super() bodies', () => {
+    // Regression: a regex literal containing braces or quotes must not desync
+    // findMatchingBrace/superObjectBodies (which would silently drop or
+    // over-capture a panel footprint).
+    const src =
+      "class P { constructor() { super({ id: 'p', re: /[{}]'\"/, defaultRowSpan: 2 }); this.x = {}; } }";
+    const bodies = superObjectBodies(src);
+    assert.equal(bodies.length, 1, 'exactly the super(...) object body should be captured');
+    assert.match(bodies[0], /id: 'p'/);
+    assert.match(bodies[0], /defaultRowSpan: 2/);
+    assert.ok(!bodies[0].includes('this.x'), 'capture must stop at the super() object close brace');
+  });
+
+  it('does not mistake division for a regex literal in super() bodies', () => {
+    const src = "class P { constructor() { super({ id: 'p', ratio: width / 2, defaultRowSpan: 3 }); } }";
+    const bodies = superObjectBodies(src);
+    assert.equal(bodies.length, 1);
+    assert.match(bodies[0], /defaultRowSpan: 3/);
+  });
+
+  it('flags a non-literal defaultRowSpan as unverifiable rather than skipping it', () => {
+    // naturalDeferredPanelFootprints must surface values it cannot statically
+    // resolve, so a footprint expressed via a constant/expression cannot
+    // silently escape the registry-drift guard.
+    const src = "super({ id: 'mystery', defaultRowSpan: ROW_SPAN_TALL });";
+    const bodies = superObjectBodies(src);
+    const body = bodies[0] ?? '';
+    const rowSpanRaw = body.match(/defaultRowSpan:\s*([^,\n}]+)/);
+    assert.ok(rowSpanRaw, 'expected a defaultRowSpan match');
+    const value = rowSpanRaw[1].trim();
+    assert.ok(!/^[2-4]$/.test(value) && value !== '1', 'value should be treated as unverifiable');
+  });
+
+  it('includes TSX sources and flags non-literal className as unverifiable', () => {
+    assert.equal(COMPONENT_SOURCE_RE.test('FuturePanel.tsx'), true);
+
+    const src = "super({ id: 'mystery-wide', className: panelClassName });";
+    const bodies = superObjectBodies(src);
+    const body = bodies[0] ?? '';
+    const classNameRaw = body.match(/className:\s*([^,\n}]+)/);
+    assert.ok(classNameRaw, 'expected a className match');
+    assert.equal(staticStringLiteralValue(classNameRaw[1]), null);
   });
 });
 

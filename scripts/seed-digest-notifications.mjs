@@ -12,8 +12,6 @@
  *   7. Updates digest:last-sent:v1:${userId}:${variant}
  */
 import { createRequire } from 'node:module';
-import { createHash } from 'node:crypto';
-import dns from 'node:dns/promises';
 import {
   escapeHtml,
   escapeTelegramHtml,
@@ -25,16 +23,26 @@ import {
 
 const require = createRequire(import.meta.url);
 const DIGEST_DIPLOMACY_DATA = require('../shared/diplomacy-keywords.json');
+// Watchlist story alerts (#4922 U3): stocks.json feeds the ticker
+// dictionary; loaded via the createRequire JSON pattern this file already
+// uses for diplomacy-keywords.json (avoids the two-sided `with {type:
+// 'json'}` bundler/node trap — see vercel-edge-gotchas).
+const WATCHLIST_STOCKS_DATA = require('../shared/stocks.json');
 const { decrypt } = require('./lib/crypto.cjs');
+const {
+  assertNotificationWebhookDeliveryUrlSafe,
+  postJsonWithPinnedAddress,
+} = require('./lib/notification-webhook-ssrf.cjs');
 const { callLLM } = require('./lib/llm-chain.cjs');
+const { flushPendingLlmEvents } = require('./lib/llm-telemetry.cjs');
 const { fetchUserPreferences, extractUserContext, formatUserProfile } = require('./lib/user-context.cjs');
 const { fetchFollowedCountries } = require('./lib/followed-countries-fetch.cjs');
 const { Resend } = require('resend');
 const { normalizeResendSender } = require('./lib/resend-from.cjs');
 import { readRawJsonFromUpstash, redisPipeline } from '../api/_upstash-json.js';
-import { classifyOpinion } from '../server/_shared/opinion-classifier.js';
 import { classifyFeelGood } from '../server/_shared/feelgood-classifier.js';
 import { classifyEphemeralLiveCoverage } from '../shared/ephemeral-live-classifier.js';
+import { shouldDropOpinionTrack } from './lib/digest-opinion-track-filter.mjs';
 import {
   composeBriefFromDigestStories,
   compareRules,
@@ -57,6 +65,10 @@ import {
 import { injectEmailSummary } from './lib/email-summary-html.mjs';
 import { issueSlotInTz } from '../shared/brief-filter.js';
 import {
+  MIN_CORROBORATING_PUBLISHERS,
+  countPublisherFamilies,
+} from '../shared/publisher-families.js';
+import {
   enrichBriefEnvelopeWithLLM,
   generateDigestProse,
   generateDigestProsePublic,
@@ -64,6 +76,10 @@ import {
   leadGroundsAgainstStory,
 } from './lib/brief-llm.mjs';
 import { parseDigestOnlyUser } from './lib/digest-only-user.mjs';
+import {
+  resolveNonDueSynthesisReuse,
+  DEFAULT_NONDUE_SYNTHESIS_REUSE_MIN,
+} from './lib/brief-synthesis-reuse.mjs';
 import { assertBriefEnvelope } from '../server/_shared/brief-render.js';
 import { signBriefUrl, BriefUrlError } from './lib/brief-url-sign.mjs';
 import {
@@ -81,6 +97,9 @@ import {
 import { readCooldownConfig } from './lib/digest-cooldown-config.mjs';
 import { evaluateCooldown } from './lib/digest-cooldown-decision.mjs';
 import { emitCooldownShadowLog } from './lib/digest-cooldown-shadow-log.mjs';
+import { buildDigestDeliveryPlan } from './lib/digest-delivery-plan.mjs';
+import { buildTickerDictionary } from '../shared/ticker-extract.js';
+import { scanAndEnqueueWatchlistStoryEvents as scanWatchlistStoryEvents } from './lib/watchlist-story-scan.mjs';
 
 const EPHEMERAL_LIVE_LOG_TITLE_SAMPLE_LIMIT = 5;
 const EPHEMERAL_LIVE_LOG_TITLE_MAX_CHARS = 160;
@@ -185,6 +204,15 @@ const BRIEF_SIGNING_SECRET_MISSING =
 // toggled independently (e.g. kill the brief LLM without silencing
 // the email's AI summary during a provider outage).
 const BRIEF_LLM_ENABLED = process.env.BRIEF_LLM_ENABLED !== '0';
+// #4917: freshness budget for reusing the prior envelope's prose on
+// non-due compose ticks (minutes; 0 disables reuse and restores the
+// pre-#4917 synthesize-every-tick behavior). Due ticks always
+// synthesize fresh regardless of this setting.
+const NONDUE_SYNTHESIS_REUSE_MS = (() => {
+  const raw = Number.parseInt(process.env.DIGEST_NONDUE_SYNTHESIS_REUSE_MIN ?? '', 10);
+  const minutes = Number.isFinite(raw) && raw >= 0 ? raw : DEFAULT_NONDUE_SYNTHESIS_REUSE_MIN;
+  return minutes * 60_000;
+})();
 
 // Free-tier follow limit (PR C / U10). Mirrors the UI cap at
 // `src/components/FollowCountryButton.ts` and the server-side mutation
@@ -314,6 +342,25 @@ const briefLlmDeps = {
 };
 
 // ── Redis helpers ──────────────────────────────────────────────────────────────
+
+/**
+ * #4917: read the user's most recent stored brief envelope via the
+ * latest-pointer. Returns null on any miss/parse failure — callers treat
+ * null as "no prior envelope" and pay a fresh synthesis.
+ */
+async function fetchLatestBriefEnvelope(userId) {
+  try {
+    const rawPtr = await upstashRest('GET', `brief:latest:${userId}`);
+    if (typeof rawPtr !== 'string' || rawPtr.length === 0) return null;
+    const ptr = JSON.parse(rawPtr);
+    if (!ptr || typeof ptr.issueSlot !== 'string' || ptr.issueSlot.length === 0) return null;
+    const rawEnv = await upstashRest('GET', `brief:${userId}:${ptr.issueSlot}`);
+    if (typeof rawEnv !== 'string' || rawEnv.length === 0) return null;
+    return JSON.parse(rawEnv);
+  } catch {
+    return null;
+  }
+}
 
 async function upstashRest(...args) {
   const res = await fetch(`${UPSTASH_URL}/${args.map(encodeURIComponent).join('/')}`, {
@@ -515,6 +562,49 @@ function matchesSensitivity(ruleSensitivity, severity) {
   return severity === 'critical';
 }
 
+// ── Watchlist story alerts (#4922 item e / U3) ───────────────────────────────
+//
+// @notification-source: rss
+//   The watchlist publisher below builds payload.title from RSS story-track
+//   rows (title persisted at ingest by list-feed-digest). Payload shape is
+//   fixed by the U3 design: { title, link, source, tickers, importanceScore,
+//   coalesceKey } — no `description` field is emitted. Registered in
+//   tests/notification-relay-payload-audit.test.mjs.
+//
+// Once per cron tick (every 30 min), independent of digest rules and digest
+// delivery: scan the story accumulator, extract tickers from title +
+// description, and enqueue one `watchlist_story_alert` event per story whose
+// importance score clears WATCHLIST_STORY_SCORE_MIN. The notification relay
+// fans events out to PRO users whose alert rule opted in AND whose
+// rule.tickers intersects payload.tickers.
+//
+// Re-alert protection: publisher-side SET NX on the shared scan-dedup
+// keyspace, keyed on the coalesceKey (`watchlist:${storyHash}` — stable
+// story identity) via the shared buildDedupMaterial helper, 24h TTL — a
+// story that stays in the 24h scan window alerts once, not every 30-min
+// tick. LPUSH failure rolls the dedup key back so the next tick retries
+// (ais-relay publishNotificationEvent parity).
+
+const WATCHLIST_TICKER_DICTIONARY = buildTickerDictionary(WATCHLIST_STOCKS_DATA?.symbols ?? []);
+
+/**
+ * One watchlist scan per cron tick. Best-effort and self-contained: any
+ * failure logs and returns — it must never block digest delivery, and a
+ * digest failure must never block it (hence the call sits at the very top
+ * of main(), before the digest-rules fetch).
+ */
+async function scanAndEnqueueWatchlistStoryEvents(nowMs) {
+  return scanWatchlistStoryEvents(nowMs, {
+    env: process.env,
+    upstashRest,
+    upstashPipeline,
+    readStoryTracksChunked,
+    tickerDictionary: WATCHLIST_TICKER_DICTIONARY,
+    logger: console,
+    scanWindowMs: DIGEST_LOOKBACK_MS,
+  });
+}
+
 const DIGEST_DIPLOMACY_KEYWORDS = DIGEST_DIPLOMACY_DATA.diplomacyKeywords;
 const DIGEST_FLASHPOINT_KEYWORDS = DIGEST_DIPLOMACY_DATA.flashpointKeywords;
 const DIGEST_DIPLOMACY_FLASHPOINT_PAIRS = DIGEST_DIPLOMACY_DATA.diplomacyFlashpointPairs;
@@ -558,8 +648,11 @@ function logDigestImportanceObservability(stories, { variant, lang, sensitivity 
     .map((s) => Array.isArray(s.mergedHashes) && s.mergedHashes.length > 0 ? s.mergedHashes.length : 1)
     .sort((a, b) => a - b);
   const diplomacyHits = stories.filter((s) => digestHasDiplomacyFlashpointSignal(s.title)).length;
+  // #6428: a metric named corroboration must count publishers, or the number
+  // an operator reads while diagnosing a quiet notification run overstates
+  // independence exactly like the gates used to.
   const corroborationHits = stories.filter((s) =>
-    (Array.isArray(s.sources) && s.sources.length >= 2) ||
+    countPublisherFamilies(s.sources) >= MIN_CORROBORATING_PUBLISHERS ||
     (Array.isArray(s.mergedHashes) && s.mergedHashes.length >= 2)
   ).length;
   if (diplomacyHits === 0 && corroborationHits === 0) return;
@@ -627,24 +720,12 @@ async function buildDigest(rule, windowStartMs) {
       continue;
     }
 
-    // Opinion / analysis exclusion (F3). The brief is event-driven
-    // intelligence — an op-ed column is not an event. Ingest stamps
-    // `isOpinion` on the story:track:v1 row; trust that stamp when
-    // present ('1' | '0'). Pre-stamp residue rows (ingested before the
-    // ingest-side stamp shipped) have NO `isOpinion` field at all — for
-    // those, re-classify from the persisted title/link/description so
-    // residue is still excluded for the row's TTL window. See
-    // docs/plans/2026-05-14-001-…-plan.md (F3, Phase 3).
-    const stampedOpinion = track.isOpinion === '1';
-    const stampMissing = typeof track.isOpinion !== 'string' || track.isOpinion.length === 0;
-    if (
-      stampedOpinion ||
-      (stampMissing && classifyOpinion({
-        title: track.title,
-        link: track.link ?? '',
-        description: typeof track.description === 'string' ? track.description : '',
-      }))
-    ) {
+    // Non-event brief exclusion (F3). The brief is event-driven intelligence
+    // — an op-ed or historical explainer is not an event.
+    // Ingest stamps `isOpinion` on the story:track:v1 row. Explicit "1" and
+    // "0" are authoritative; only unstamped legacy rows are classified at
+    // read time by the pure helper below.
+    if (shouldDropOpinionTrack(track)) {
       droppedOpinion++;
       continue;
     }
@@ -1111,75 +1192,6 @@ function formatDigestHtml(stories, nowMs) {
 </div>`;
 }
 
-// ── Sprint 1 / U7 production-gap shim: BriefStory → formatter shape ──
-//
-// The U7 invariant `digest.cards ⊆ brief.cards` only holds in
-// production if `formatDigest`/`formatDigestHtml` consume the brief
-// envelope's filtered slice (capped at MAX_STORIES_PER_USER=12, post-
-// compose, post-filter), NOT the raw `stories` pool from `buildDigest`
-// (capped at DIGEST_MAX_ITEMS=30).
-//
-// The two formatters above were written when there was no envelope —
-// they expect raw-shape stories with `{title, severity, sources, link,
-// description, phase}`. The brief envelope's `BriefStory` carries a
-// different field set: `{headline, threatLevel, source, sourceUrl,
-// description, clusterId, ...}`. This shim maps the envelope shape to
-// the formatter shape without touching the formatters themselves,
-// keeping the U7 invariant holdable on the live send path with the
-// minimum surgical change.
-//
-// Compatibility decisions:
-//   - `headline` → `title`. Direct rename.
-//   - `threatLevel` → `severity`. The values overlap (`critical`,
-//     `high`, `medium`); a `BriefStory` `low` falls into the formatter's
-//     `high` bucket fallback (line ~651 / ~692). That's a benign
-//     mis-bucket — the brief composer's filter already drops `low` from
-//     the pool today, so the production occurrence is zero.
-//   - `source` (single string) → `sources` (array). Wrap into a
-//     1-element array; empty when missing. Multi-source fan-out for the
-//     formatter's "+N" suffix is lost here — acceptable trade-off
-//     because the BriefStory schema only carries the primary source by
-//     design (per shared/brief-envelope.d.ts:112).
-//   - `sourceUrl` → `link`. Direct rename. Empty string when absent
-//     (the formatter renders unlinked text in that case).
-//   - `description` → `description`. Direct passthrough.
-//   - `clusterId` → `hash`. THIS IS THE U7-LOAD-BEARING MAPPING. The
-//     formatter doesn't consume `hash` for rendering, but the U7
-//     invariant projection (`projectDigestEmitClusterId` in the
-//     companion test) reads it as the per-card identity. Setting
-//     `hash = clusterId` makes the runtime emit set provably equal to
-//     the brief envelope's clusterId set.
-//   - `phase` is not on `BriefStory`. Default to `'sustained'` — a
-//     valid phase value with a dedicated PHASE_COLOR entry, no
-//     filtering effect (the only phase that filters is `'fading'`,
-//     and that filter lives in `buildDigest`, not the formatters).
-//
-// Why an inline shim and not a shared helper: this transformation is
-// load-bearing only for the cron's send loop. Any other consumer that
-// wants the formatter shape would convert via this function would couple
-// itself to the BriefStory→raw mapping that is not load-bearing
-// anywhere else. Keep it local until a second consumer appears.
-function briefStoriesToFormatterShape(briefStories) {
-  if (!Array.isArray(briefStories)) return [];
-  return briefStories.map((s) => {
-    const sources = typeof s?.source === 'string' && s.source.length > 0 ? [s.source] : [];
-    return {
-      title: typeof s?.headline === 'string' ? s.headline : '',
-      severity: typeof s?.threatLevel === 'string' ? s.threatLevel : 'high',
-      sources,
-      link: typeof s?.sourceUrl === 'string' ? s.sourceUrl : '',
-      description: typeof s?.description === 'string' ? s.description : '',
-      // 'sustained' has a defined PHASE_COLOR entry in the formatter
-      // and is NOT 'fading' (the only phase value that drops in
-      // buildDigest). The formatter only uses phase for cosmetic
-      // colour/label, never for filtering.
-      phase: 'sustained',
-      // Load-bearing for the U7 invariant — see header above.
-      hash: typeof s?.clusterId === 'string' ? s.clusterId : '',
-    };
-  });
-}
-
 // ── (Removed) standalone generateAISummary ───────────────────────────────────
 //
 // Prior to 2026-04-25 a separate `generateAISummary()` here ran a
@@ -1218,10 +1230,6 @@ async function deactivateChannel(userId, channelType) {
   } catch (err) {
     console.warn(`[digest] Deactivate request failed for ${userId}/${channelType}:`, err.message);
   }
-}
-
-function isPrivateIP(ip) {
-  return /^(10\.|172\.(1[6-9]|2\d|3[01])\.|192\.168\.|127\.|::1|fc|fd)/.test(ip);
 }
 
 // ── Send functions ────────────────────────────────────────────────────────────
@@ -1362,18 +1370,21 @@ async function sendSlack(userId, webhookEnvelope, text) {
     console.warn(`[digest] Slack decrypt failed for ${userId}:`, err.message); return false;
   }
   if (!SLACK_RE.test(webhookUrl)) { console.warn(`[digest] Slack URL invalid for ${userId}`); return false; }
+  let safeUrl;
+  let resolvedAddresses;
   try {
-    const hostname = new URL(webhookUrl).hostname;
-    const addrs = await dns.resolve4(hostname).catch(() => []);
-    if (addrs.some(isPrivateIP)) { console.warn(`[digest] Slack SSRF blocked for ${userId}`); return false; }
-  } catch { return false; }
+    ({ url: safeUrl, resolvedAddresses } = await assertNotificationWebhookDeliveryUrlSafe(webhookUrl));
+  } catch (err) {
+    console.warn(`[digest] Slack URL rejected for ${userId}:`, err.message);
+    return false;
+  }
   try {
-    const res = await fetch(webhookUrl, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', 'User-Agent': 'worldmonitor-digest/1.0' },
-      body: JSON.stringify({ text, unfurl_links: false }),
-      signal: AbortSignal.timeout(10000),
-    });
+    const res = await postJsonWithPinnedAddress(
+      safeUrl,
+      JSON.stringify({ text, unfurl_links: false }),
+      { 'Content-Type': 'application/json', 'User-Agent': 'worldmonitor-digest/1.0' },
+      resolvedAddresses,
+    );
     if (res.status === 404 || res.status === 410) {
       console.warn(`[digest] Slack webhook gone for ${userId}, deactivating`);
       await deactivateChannel(userId, 'slack');
@@ -1396,19 +1407,22 @@ async function sendDiscord(userId, webhookEnvelope, text) {
     console.warn(`[digest] Discord decrypt failed for ${userId}:`, err.message); return false;
   }
   if (!DISCORD_RE.test(webhookUrl)) { console.warn(`[digest] Discord URL invalid for ${userId}`); return false; }
+  let safeUrl;
+  let resolvedAddresses;
   try {
-    const hostname = new URL(webhookUrl).hostname;
-    const addrs = await dns.resolve4(hostname).catch(() => []);
-    if (addrs.some(isPrivateIP)) { console.warn(`[digest] Discord SSRF blocked for ${userId}`); return false; }
-  } catch { return false; }
+    ({ url: safeUrl, resolvedAddresses } = await assertNotificationWebhookDeliveryUrlSafe(webhookUrl));
+  } catch (err) {
+    console.warn(`[digest] Discord URL rejected for ${userId}:`, err.message);
+    return false;
+  }
   const content = text.length > 2000 ? text.slice(0, 1999) + '\u2026' : text;
   try {
-    const res = await fetch(webhookUrl, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', 'User-Agent': 'worldmonitor-digest/1.0' },
-      body: JSON.stringify({ content }),
-      signal: AbortSignal.timeout(10000),
-    });
+    const res = await postJsonWithPinnedAddress(
+      safeUrl,
+      JSON.stringify({ content }),
+      { 'Content-Type': 'application/json', 'User-Agent': 'worldmonitor-digest/1.0' },
+      resolvedAddresses,
+    );
     if (res.status === 404 || res.status === 410) {
       console.warn(`[digest] Discord webhook gone for ${userId}, deactivating`);
       await deactivateChannel(userId, 'discord');
@@ -1445,21 +1459,12 @@ async function sendWebhook(userId, webhookEnvelope, stories, aiSummary) {
     console.warn(`[digest] Webhook decrypt failed for ${userId}:`, err.message);
     return false;
   }
-  let parsed;
-  try { parsed = new URL(url); } catch {
-    console.warn(`[digest] Webhook invalid URL for ${userId}`);
-    await deactivateChannel(userId, 'webhook');
-    return false;
-  }
-  if (parsed.protocol !== 'https:') {
-    console.warn(`[digest] Webhook rejected non-HTTPS for ${userId}`);
-    return false;
-  }
+  let safeUrl;
+  let resolvedAddresses;
   try {
-    const addrs = await dns.resolve4(parsed.hostname);
-    if (addrs.some(isPrivateIP)) { console.warn(`[digest] Webhook SSRF blocked for ${userId}`); return false; }
-  } catch {
-    console.warn(`[digest] Webhook DNS resolve failed for ${userId}`);
+    ({ url: safeUrl, resolvedAddresses } = await assertNotificationWebhookDeliveryUrlSafe(url));
+  } catch (err) {
+    console.warn(`[digest] Webhook URL rejected for ${userId}:`, err.message);
     return false;
   }
   const payload = JSON.stringify({
@@ -1470,12 +1475,12 @@ async function sendWebhook(userId, webhookEnvelope, stories, aiSummary) {
     storyCount: stories.length,
   });
   try {
-    const resp = await fetch(url, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', 'User-Agent': 'worldmonitor-digest/1.0' },
-      body: payload,
-      signal: AbortSignal.timeout(10000),
-    });
+    const resp = await postJsonWithPinnedAddress(
+      safeUrl,
+      payload,
+      { 'Content-Type': 'application/json', 'User-Agent': 'worldmonitor-digest/1.0' },
+      resolvedAddresses,
+    );
     if (resp.status === 404 || resp.status === 410 || resp.status === 403) {
       console.warn(`[digest] Webhook ${resp.status} for ${userId} — deactivating`);
       await deactivateChannel(userId, 'webhook');
@@ -1808,8 +1813,8 @@ async function composeAndStoreBriefForUser(userId, annotated, insightsNumbers, d
   let synthesis = null;
   let publicLead = null;
   let synthesisLevel = 3;  // pessimistic default; bumped on success
+  let synthesisReused = false;
   if (BRIEF_LLM_ENABLED) {
-    const ctx = await buildSynthesisCtx(winner.rule, nowMs);
     // Synthesis-boundary adapter. `winnerStories` is the raw
     // buildDigest pool ({ title, severity, sources }); the synthesis
     // path (buildDigestPrompt / checkLeadGrounding / hashDigestInput)
@@ -1822,42 +1827,75 @@ async function composeAndStoreBriefForUser(userId, annotated, insightsNumbers, d
     // `winnerStories` (digestStoryToUpstreamTopStory expects the raw
     // shape). See plan 2026-05-14-001 F2 / Phase 2.
     const synthesisStories = winnerStories.map(digestStoryToSynthesisShape);
-    const result = await runSynthesisWithFallback(
-      userId,
-      synthesisStories,
-      sensitivity,
-      ctx,
-      briefLlmDeps,
-      (level, kind, err) => {
-        if (kind === 'throw') {
-          console.warn(
-            `[digest] brief: synthesis L${level} threw for ${userId} — falling to L${level + 1}:`,
-            err?.message,
-          );
-        } else if (kind === 'success' && level === 2) {
-          console.log(`[digest] synthesis level=2_degraded user=${userId}`);
-        } else if (kind === 'success' && level === 3) {
-          console.log(`[digest] synthesis level=3_stub user=${userId}`);
-        }
-      },
-    );
-    synthesis = result.synthesis;
-    synthesisLevel = result.level;
-    // Public synthesis — parallel call. Profile-stripped; cache-
-    // shared across all users for the same (date, sensitivity,
-    // story-pool). Captures the FULL prose object (lead + signals +
-    // threads) since each personalised counterpart in the envelope
-    // can carry profile bias and the public surface needs sibling
-    // safe-versions of all three. Failure is non-fatal — the
-    // renderer's public-mode fail-safes (omit pull-quote / omit
-    // signals page / category-derived threads stub) handle absence
-    // rather than leaking the personalised version. Same adapted
-    // pool as the personalised synthesis.
-    try {
-      const pub = await generateDigestProsePublic(synthesisStories, sensitivity, briefLlmDeps);
-      if (pub) publicLead = pub;  // { lead, threads, signals, rankedStoryHashes }
-    } catch (err) {
-      console.warn(`[digest] brief: publicLead generation failed for ${userId}:`, err?.message);
+
+    // #4917: on a non-due tick the compose only refreshes the dashboard
+    // preview — nothing is delivered — so a young prior envelope's prose
+    // can stand in for the paid synthesis + public-lead calls, provided
+    // it still grounds against the CURRENT pool (pool rotation or an L3
+    // stub lead fails the gate and pays a fresh generation). Due ticks
+    // never enter this branch: delivered digests are always fresh
+    // (`winner.due` is preferred by pickWinningCandidateWithPool, so a
+    // due candidate with stories is always the winner).
+    if (!winner.due && NONDUE_SYNTHESIS_REUSE_MS > 0) {
+      const prior = await fetchLatestBriefEnvelope(userId);
+      const decision = resolveNonDueSynthesisReuse(prior, {
+        nowMs,
+        maxAgeMs: NONDUE_SYNTHESIS_REUSE_MS,
+        currentStories: synthesisStories,
+      });
+      if (decision.reuse) {
+        synthesis = decision.synthesis;
+        publicLead = decision.publicLead;
+        synthesisLevel = 1;
+        synthesisReused = true;
+        console.log(
+          `[digest] synthesis reused user=${userId} ` +
+            `age_min=${Math.round(decision.ageMs / 60_000)} public=${publicLead ? 1 : 0}`,
+        );
+      } else if (decision.reason !== 'no_prior_envelope') {
+        console.log(`[digest] synthesis reuse declined user=${userId} reason=${decision.reason}`);
+      }
+    }
+
+    if (!synthesisReused) {
+      const ctx = await buildSynthesisCtx(winner.rule, nowMs);
+      const result = await runSynthesisWithFallback(
+        userId,
+        synthesisStories,
+        sensitivity,
+        ctx,
+        briefLlmDeps,
+        (level, kind, err) => {
+          if (kind === 'throw') {
+            console.warn(
+              `[digest] brief: synthesis L${level} threw for ${userId} — falling to L${level + 1}:`,
+              err?.message,
+            );
+          } else if (kind === 'success' && level === 2) {
+            console.log(`[digest] synthesis level=2_degraded user=${userId}`);
+          } else if (kind === 'success' && level === 3) {
+            console.log(`[digest] synthesis level=3_stub user=${userId}`);
+          }
+        },
+      );
+      synthesis = result.synthesis;
+      synthesisLevel = result.level;
+      // Public synthesis — parallel call. Profile-stripped; cache-
+      // shared across all users for the same (date, sensitivity,
+      // story-pool). Captures the FULL prose object (lead + signals +
+      // threads) since each personalised counterpart in the envelope
+      // can carry profile bias and the public surface needs sibling
+      // safe-versions of all three. Failure is non-fatal — the
+      // renderer's public-mode fail-safes (omit pull-quote / omit
+      // signals page / category-derived threads stub) handle absence
+      // rather than leaking the personalised version. Same adapted
+      // pool as the personalised synthesis.
+      try {
+        const pub = await generateDigestProsePublic(synthesisStories, sensitivity, briefLlmDeps);
+        if (pub) publicLead = pub;  // { lead, threads, signals, rankedStoryHashes }
+      } catch (err) {
+        console.warn(`[digest] brief: publicLead generation failed for ${userId}:`, err?.message);
+      }
     }
   }
 
@@ -2145,6 +2183,11 @@ async function main() {
   digestRunStartedAtMs = nowMs;
   console.log('[digest] Cron run start:', new Date(nowMs).toISOString());
 
+  // Watchlist story alerts (#4922 U3): enqueue BEFORE the digest-rules fetch
+  // so a failed/empty rules fetch can't suppress the scan, and independent of
+  // whether any story also ships in a digest. Never throws.
+  await scanAndEnqueueWatchlistStoryEvents(nowMs);
+
   let rules;
   try {
     const res = await fetch(`${CONVEX_SITE_URL}/relay/digest-rules`, {
@@ -2417,76 +2460,15 @@ async function main() {
       briefLead = briefSynthesis?.lead ?? null;
     }
 
-    // Sprint 1 / U7 production-gap fix.
-    //
-    // Pre-fix the formatters consumed the raw `stories` pool (capped
-    // at DIGEST_MAX_ITEMS=30 by buildDigest). Post-fix they consume
-    // the brief envelope's `data.stories` (capped at MAX_STORIES_PER_USER
-    // =12 by filterTopStories). This is what makes the U7 invariant
-    // `digest.cards ⊆ brief.cards` HOLD ON THE LIVE SEND PATH — without
-    // this swap the email body could surface clusterIds the brief
-    // envelope omitted (the 18-30 stories the cap dropped), which
-    // would orphan their delivered-log keys from the magazine side.
-    //
-    // briefForUser is guaranteed non-null in this branch (the
-    // canonical-rule filter at the top of the loop returned only when
-    // briefForUser was present). The compose-miss fallback path
-    // (briefForUser === undefined) does NOT reach here — that branch
-    // either skips the user or falls through with magazineUrl=null;
-    // the formatters in that fallback continue to consume the raw
-    // stories pool, accepting U7-invariant degradation as the cost of
-    // delivering SOMETHING for that one tick.
-    //
-    // Compatibility shim: briefStoriesToFormatterShape maps the
-    // BriefStory schema to the formatter's expected raw-shape fields.
-    // See the function header for field-by-field rationale + the
-    // load-bearing `clusterId → hash` mapping that makes the U7
-    // invariant projection work at runtime.
-    const briefEnvelopeStories = brief?.envelope?.data?.stories;
-    const formatterStories = Array.isArray(briefEnvelopeStories) && briefEnvelopeStories.length > 0
-      ? briefStoriesToFormatterShape(briefEnvelopeStories)
-      : stories; // fallback: brief envelope absent (compose-miss branch above)
-
-    // Codex PR #3617 round-4 P2 — unified iterable for U4/U5 coverage in
-    // both branches.
-    //
-    // Pre-fix the cooldown loop (U5) and delivered-log writer (U4) were
-    // both gated on `briefEnvelopeStories.length > 0`, so under
-    // compose-miss (brief absent) the digest cards were SENT to the
-    // user but the U4/U5 substrate skipped them entirely. Multi-tick
-    // compose outages (e.g. signing secret unset for 6h) accumulated
-    // un-tracked deliveries; when compose recovered, the cooldown
-    // saw "no prior delivery" and re-aired everything the user had
-    // received during the outage.
-    //
-    // Fix: build a unified `cooldownIterableStories` array that both
-    // branches feed. Under brief-success it's the v4 BriefStory shape
-    // directly (already has clusterId, threatLevel, source, sourceUrl,
-    // headline). Under compose-miss it's a normalized projection of
-    // the raw `stories` pool — fields mapped by hand from the
-    // post-buildDigest shape (severity → threatLevel, link → sourceUrl,
-    // title → headline, mergedHashes[0] || hash → clusterId).
-    //
-    // Same downstream iteration in both U4 and U5 loops; same
-    // sourceCountByClusterId Map (already keyed on repHash, which
-    // matches both branches' clusterId semantics).
-    const cooldownIterableStories = Array.isArray(briefEnvelopeStories) && briefEnvelopeStories.length > 0
-      ? briefEnvelopeStories
-      : (Array.isArray(stories) ? stories.map((rawStory) => {
-          const repHash = Array.isArray(rawStory?.mergedHashes)
-            && rawStory.mergedHashes.length > 0
-            && typeof rawStory.mergedHashes[0] === 'string'
-            ? rawStory.mergedHashes[0]
-            : (typeof rawStory?.hash === 'string' ? rawStory.hash : '');
-          const sources = Array.isArray(rawStory?.sources) ? rawStory.sources : [];
-          return {
-            clusterId: repHash,
-            threatLevel: typeof rawStory?.severity === 'string' ? rawStory.severity : 'unknown',
-            source: typeof sources[0] === 'string' ? sources[0] : '',
-            sourceUrl: typeof rawStory?.link === 'string' ? rawStory.link : '',
-            headline: typeof rawStory?.title === 'string' ? rawStory.title : '',
-          };
-        }) : []);
+    const deliveryPlan = buildDigestDeliveryPlan({
+      briefStories: brief?.envelope?.data?.stories,
+      rawStories: stories,
+    });
+    const {
+      formatterStories,
+      cooldownIterableStories,
+      sourceCountByClusterId,
+    } = deliveryPlan;
 
     const storyListPlain = formatDigest(formatterStories, nowMs);
     if (!storyListPlain) continue;
@@ -2533,42 +2515,6 @@ async function main() {
     // next tick spends zero on cooldown.
     const cooldownDecisions = [];
     const ruleIdComposite = `${rule.variant ?? 'full'}:${rule.lang ?? 'en'}:${rule.sensitivity ?? 'high'}`;
-    // Codex PR #3617 P1 — real per-cluster source count for U4 writes
-    // and U5 cooldown evaluation.
-    //
-    // The brief envelope's BriefStory schema only carries a single
-    // `source` string (the primary wire) — the original cluster's full
-    // sources[] array is not preserved. Reading 0/1 off briefStory.source
-    // collapses real source counts (5, 10, 37+) and breaks U5's "+5
-    // sources within floor" evolution bypass: the delta from N to 0/1
-    // is always 0 or 1, never ≥5. Without this, today's shadow rows
-    // seed bad history that Sprint 2's enforce mode would inherit.
-    //
-    // Fix: derive sourceCount from the raw clustered `stories` pool
-    // (post-buildDigest, pre-filterTopStories) where the original
-    // sources[] is still attached. Match by cluster identity:
-    // mergedHashes[0] when present (rep's own hash by U3's contract),
-    // else the story's own hash (singletons). One Map build per send,
-    // O(1) lookup per cluster iteration.
-    const sourceCountByClusterId = new Map();
-    if (Array.isArray(stories)) {
-      for (const rawStory of stories) {
-        const repHash = Array.isArray(rawStory?.mergedHashes)
-          && rawStory.mergedHashes.length > 0
-          && typeof rawStory.mergedHashes[0] === 'string'
-          ? rawStory.mergedHashes[0]
-          : (typeof rawStory?.hash === 'string' ? rawStory.hash : '');
-        if (!repHash) continue;
-        const sources = Array.isArray(rawStory?.sources) ? rawStory.sources : [];
-        // Existing entry wins (first-rep-by-iteration order). Raw
-        // stories shouldn't duplicate clusterIds post-dedup, but the
-        // defensive first-write semantics protect against a future
-        // dedup bug double-counting sources.
-        if (!sourceCountByClusterId.has(repHash)) {
-          sourceCountByClusterId.set(repHash, sources.length);
-        }
-      }
-    }
     // Slot string mirrors the brief composer: `issueSlotInTz(nowMs, tz)`.
     // We use the same tz the composer used (rule.digestTimezone, default
     // 'UTC') so the slot naming aligns 1:1 with the brief envelope's
@@ -2995,6 +2941,9 @@ async function main() {
       sentCount,
       errorReason: `brief_compose_failed:${composeFailed}:success:${composeSuccess}`,
     });
+    // process.exit does not drain in-flight promises — flush fire-and-forget
+    // llm_call telemetry first (bounded by the 1.5s fetch timeout).
+    await flushPendingLlmEvents();
     process.exit(1);
   }
 
@@ -3010,5 +2959,6 @@ main().catch(async (err) => {
     status: 'error',
     errorReason: `fatal:${err?.message ?? err}`,
   });
+  await flushPendingLlmEvents();
   process.exit(1);
 });

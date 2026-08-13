@@ -37,6 +37,7 @@ const ALLOWED_HEADERS = [
   'X-Pro-Key',
   'X-WorldMonitor-Desktop-Timestamp',
   'X-WorldMonitor-Desktop-Signature',
+  'Idempotency-Key',
   'Mcp-Session-Id',
   'MCP-Protocol-Version',
   'Last-Event-ID',
@@ -46,6 +47,19 @@ const EXPOSED_HEADERS = [
   'Mcp-Session-Id',
   'WWW-Authenticate',
   'Retry-After',
+  'Idempotency-Key',
+  'Idempotent-Replayed',
+  'Location',
+  // See api/_cors.js — the gateway emits this on every billing-verification
+  // denial and cross-origin clients could not read it (#5622).
+  'X-Billing-Verification',
+  'X-RateLimit-Limit',
+  'X-RateLimit-Remaining',
+  'X-RateLimit-Reset',
+  'X-WorldMonitor-Bbox',
+  'X-WorldMonitor-Bbox-Missing',
+  'X-WorldMonitor-Bbox-Invalid',
+  'X-Military-Bbox',
 ].join(', ');
 
 export function isAllowedOrigin(origin: string): boolean {

@@ -1,6 +1,6 @@
 ---
 title: "CII Risk Scoring Methodology"
-description: "Editorial methodology behind the Composite Instability Index (CII) and Strategic Risk roll-up. Documents per-country baselineRisk, eventMultiplier, the four-component score (Unrest, Conflict, Security, Information), strategic-risk band derivation, and the v8 formula version stamped on every CiiScore."
+description: "Editorial methodology behind the Composite Instability Index — baseline risk, event multiplier, four-component score, and strategic-risk bands."
 ---
 
 Published methodology note for the **Composite Instability Index (CII)** and
@@ -24,7 +24,7 @@ The current version is **v8**.
 > cached `conflict:ucdp-events:v1` feed (whose rows actually carry
 > `violenceType` / `deathsBest` / `dateStart`), so UCDP never applied its
 > war (floor 70) / minor (floor 50) score floor and never counted toward
-> `/api/health.riskScores` realtime signal coverage. UCDP is now classified
+> `riskScores` realtime health/cache signal coverage. UCDP is now classified
 > per country over a 2-year trailing window (war when total deaths > 1000 or
 > event count > 100; minor when event count > 10), matching the frontend
 > `deriveUcdpClassifications` heuristic. The classifier is configured for that
@@ -131,9 +131,9 @@ The current version is **v8**.
 > `methodology_version` should re-baseline.
 
 > **Heads up — score contract changes.** Any edit that changes server/API
-> per-country baselines, event multipliers, strategic-risk roll-up
-> coefficients, inline server formula literals, guarded top-level formula
-> constants, or CII movement semantics MUST
+> per-country baselines, event multipliers, climate-zone country attribution,
+> strategic-risk roll-up coefficients, inline server formula literals, guarded
+> top-level formula constants, or CII movement semantics MUST
 > come with a bump of
 > `CII_FORMULA_VERSION` in
 > `server/worldmonitor/intelligence/v1/_risk-config.ts`, an update to this
@@ -278,11 +278,17 @@ These flags are runtime quality markers and do not change `methodology_version`.
 
 ## 2. Per-country `baselineRisk` and `eventMultiplier`
 
-These are the editorial values applied by both server-side API scoring and
-frontend client-side CII rendering. The source of truth is
-[`shared/cii-weights.ts`](../../shared/cii-weights.ts); server and frontend
-tables derive from that module so coefficient drift fails in tests instead of
-shipping silently.
+These are the editorial values applied by server-side API scoring. The source
+of truth is
+[`shared/cii-weights.ts`](https://github.com/koala73/worldmonitor/blob/main/shared/cii-weights.ts); the scorer derives its coefficients from that module so
+coefficient drift fails in tests instead of shipping silently. The browser
+consumes cached server-produced CII scores rather than calculating a local
+fallback.
+
+Climate anomaly attribution uses the canonical
+[`shared/cii-climate-zones.ts`](https://github.com/koala73/worldmonitor/blob/main/shared/cii-climate-zones.ts)
+map. Changes to that map can shift server/API scores and follow the score
+contract-change protocol above.
 
 The Tier-1 country set is a curated monitoring universe, not an automatic
 ranking of all sovereign states. Countries enter the set when they satisfy at
@@ -392,7 +398,7 @@ overallScore = min(100, round(weightedAvg * 0.70 + 15))             # banded to 
 
 The decay step, top-N window, scale-floor (`15`), and scale-factor (`0.70`)
 are all defined in
-[`server/worldmonitor/intelligence/v1/_risk-config.ts`](../../server/worldmonitor/intelligence/v1/_risk-config.ts).
+[`server/worldmonitor/intelligence/v1/_risk-config.ts`](https://github.com/koala73/worldmonitor/blob/main/server/worldmonitor/intelligence/v1/_risk-config.ts).
 Their **rationale**:
 
 - **`STRATEGIC_RISK_POSITIONAL_DECAY = 0.15`** — the most-affected country
