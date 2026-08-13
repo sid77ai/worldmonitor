@@ -876,6 +876,7 @@ function gpsjamDevPlugin(): Plugin {
 function gfwTileDevPlugin(): Plugin {
   return {
     name: 'gfw-tile-dev',
+    apply: 'serve',
     configureServer(server) {
       server.middlewares.use(async (req, res, next) => {
         if (!req.url?.startsWith('/api/gfw-tile')) return next();
@@ -1212,14 +1213,6 @@ export default defineConfig(({ mode }) => {
               }
               if (id.includes('/h3-js/')) {
                 return 'h3-js';
-              }
-              if (
-                id.includes('/@deck.gl/')
-                || id.includes('/@luma.gl/')
-                || id.includes('/@loaders.gl/')
-                || id.includes('/@math.gl/')
-              ) {
-                return 'deck-stack';
               }
               if (id.includes('/d3/')) {
                 return 'd3';

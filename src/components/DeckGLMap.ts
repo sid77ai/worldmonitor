@@ -55,7 +55,6 @@ import type { Earthquake } from '@/services/earthquakes';
 import type { ClimateAnomaly } from '@/services/climate';
 import type { RadiationObservation } from '@/services/radiation';
 import { ArcLayer } from '@deck.gl/layers';
-import { MVTLayer } from '@deck.gl/geo-layers';
 import type { WeatherAlert } from '@/services/weather';
 import { escapeHtml } from '@/utils/sanitize';
 import {
@@ -588,6 +587,8 @@ export class DeckGLMap {
   private aisDisruptions: AisDisruptionEvent[] = [];
   private aisDensity: AisDensityZone[] = [];
   private commercialVessels: CommercialVesselReport[] = [];
+  private gfwMvtLayerClass: typeof import('@deck.gl/geo-layers')['MVTLayer'] | null = null;
+  private gfwMvtLayerLoad: Promise<void> | null = null;
   private liveTankers: Array<{ mmsi: string; lat: number; lon: number; speed: number; shipType: number; name: string }> = [];
   private liveTankersAbort: AbortController | null = null;
   private liveTankersTimer: ReturnType<typeof setInterval> | null = null;
@@ -3496,7 +3497,21 @@ export class DeckGLMap {
     });
   }
 
-  private createGfwMaritimeLayers(): MVTLayer[] {
+  private createGfwMaritimeLayers(): Layer[] {
+    const MVTLayer = this.gfwMvtLayerClass;
+    if (!MVTLayer) {
+      if (!this.gfwMvtLayerLoad) {
+        this.gfwMvtLayerLoad = import('@deck.gl/geo-layers')
+          .then(({ MVTLayer: LoadedMVTLayer }) => {
+            this.gfwMvtLayerClass = LoadedMVTLayer;
+            if (!this.destroyed && this.state.layers.ais) this.render();
+          })
+          .catch((error: unknown) => {
+            console.warn('[DeckGLMap] Failed to load GFW maritime layers:', error);
+          });
+      }
+      return [];
+    }
     const tileUrl = (dataset: 'presence' | 'sar') => toApiUrl(
       `/api/gfw-tile?dataset=${dataset}&z={z}&x={x}&y={y}`,
     );

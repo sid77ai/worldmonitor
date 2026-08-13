@@ -1275,6 +1275,18 @@ describe('security header guardrails', () => {
     );
   });
 
+  it('keeps the GFW development middleware out of production bundles', () => {
+    const pluginSource = viteConfigSource.match(
+      /function gfwTileDevPlugin\(\): Plugin \{[\s\S]*?\n\}\n\n\/\/ Mirror the WebMCP/,
+    )?.[0] ?? '';
+    assert.ok(pluginSource, 'Vite must define the GFW development middleware plugin');
+    assert.match(
+      pluginSource,
+      /apply:\s*'serve'/,
+      'GFW middleware imports an Edge handler and must only participate in the dev server',
+    );
+  });
+
   it('runs the strict WebMCP iframe probe in an enabled Chrome milestone', () => {
     const script = packageJson.scripts?.['test:e2e:webmcp'] ?? '';
     const variantSmokeJob = testWorkflowSource.match(
