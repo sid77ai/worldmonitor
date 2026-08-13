@@ -2302,15 +2302,10 @@
       "host": "discord.gg",
       "provider": "discord.gg",
       "kind": "structured",
-      "observed": true,
+      "observed": false,
       "license": "Excluded: first-party, control-plane, UI, or rendering transport",
       "attribution": "Excluded from the external-provider count: not an ingested upstream dataset.",
-      "status": "excluded",
-      "references": [
-        {
-          "path": "src/components/CommunityWidget.ts"
-        }
-      ]
+      "status": "excluded"
     },
     {
       "host": "discordstatus.com",
@@ -3212,6 +3207,20 @@
       ]
     },
     {
+      "host": "gateway.api.globalfishingwatch.org",
+      "provider": "gateway.api.globalfishingwatch.org",
+      "kind": "structured",
+      "observed": true,
+      "license": "Provider terms for this upstream API/dataset; verify before redistribution",
+      "attribution": "Credit gateway.api.globalfishingwatch.org and link to the original upstream API/dataset.",
+      "status": "terms-review",
+      "references": [
+        {
+          "path": "api/gfw-tile.js"
+        }
+      ]
+    },
+    {
       "host": "gcaptain.com",
       "provider": "gcaptain.com",
       "kind": "feed",
@@ -3547,6 +3556,20 @@
         },
         {
           "path": "src/config/feeds.ts"
+        }
+      ]
+    },
+    {
+      "host": "id.barentswatch.no",
+      "provider": "id.barentswatch.no",
+      "kind": "structured",
+      "observed": true,
+      "license": "Provider terms for this upstream API/dataset; verify before redistribution",
+      "attribution": "Credit id.barentswatch.no and link to the original upstream API/dataset.",
+      "status": "terms-review",
+      "references": [
+        {
+          "path": "scripts/ais-relay.cjs"
         }
       ]
     },
@@ -4021,6 +4044,20 @@
       ]
     },
     {
+      "host": "live.ais.barentswatch.no",
+      "provider": "live.ais.barentswatch.no",
+      "kind": "structured",
+      "observed": true,
+      "license": "Provider terms for this upstream API/dataset; verify before redistribution",
+      "attribution": "Credit live.ais.barentswatch.no and link to the original upstream API/dataset.",
+      "status": "terms-review",
+      "references": [
+        {
+          "path": "scripts/ais-relay.cjs"
+        }
+      ]
+    },
+    {
       "host": "live.alarabiya.net",
       "provider": "live.alarabiya.net",
       "kind": "feed",
@@ -4122,6 +4159,9 @@
       "attribution": "Excluded from the provider count: local-only URL.",
       "status": "excluded",
       "references": [
+        {
+          "path": "api/maritime/v1/[rpc].ts"
+        },
         {
           "path": "scripts/ais-relay.cjs"
         },
